@@ -371,6 +371,10 @@ What that means in practice:
   autostart with "apply on start") to re-apply.
 - Covers the **24-LED pump ring** and the bundled **RGB Core fan** chain; ring
   and fans can be synced or driven independently.
+- **2023 Kraken setups:** the 2023 pump has no LEDs; its RGB fans hang off a
+  separate **NZXT 2023 RGB Controller** (`1e71:2012` / `1e71:2021`). When
+  liquidctl 1.16+ finds one, the **Fans** panel drives it (all its fans as one
+  chain); the Ring panel has nothing to light there.
 
 **Why is the LCD sensor screen refresh 2 s by default?**
 Each rendered frame is a full-resolution bitmap uploaded over USB — roughly

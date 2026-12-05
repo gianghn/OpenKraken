@@ -24,20 +24,31 @@ Design notes
 from __future__ import annotations
 
 import errno
+import importlib
 import logging
 import math
 import threading
 import time
 from collections import deque
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol, cast, runtime_checkable
+
+from PIL import UnidentifiedImageError
 
 try:  # pyusb is a liquidctl dependency; guarded so importing this module can't fail
     from usb.core import USBError as _USBError
 
     _USB_ERRORS: tuple[type[BaseException], ...] = (_USBError,)
-except Exception:  # pragma: no cover - pyusb absent (hidapi-only environment)
+except ImportError:  # pyusb absent (hidapi-only environment)
     _USB_ERRORS = ()
+
+_BULK_PAIR_ERRORS: tuple[type[BaseException], ...] = (
+    *_USB_ERRORS,
+    ImportError,
+    OSError,
+    ValueError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -122,12 +133,13 @@ _LCD_HANDSHAKE_RETRIES = 3
 _LCD_RING_STREAM_PRODUCTS = frozenset({0x3012})
 
 #: Held ring frames (HID read desync, or a bucket setup/switch the firmware
-#: refused -- not a refused delete, see :meth:`KrakenDevice._note_lcd_frame_stuck`) within the last :data:`_LCD_RING_TROUBLE_WINDOW` ring
-#: frames after which ``"auto"`` gives the ring up for the rest of the session
-#: and falls back to full static uploads.  Counted over a window, not as a
-#: streak: with a second reader on the HID stream (issue #11, the nzxt_kraken3
-#: kernel driver) desyncs and refused setups interleave with frames that do
-#: land -- some of them garbled -- so a consecutive count never got there.
+#: refused -- not a refused delete, see :meth:`KrakenDevice._note_lcd_frame_stuck`)
+#: within the last :data:`_LCD_RING_TROUBLE_WINDOW` ring frames after which
+#: ``"auto"`` gives the ring up for the rest of the session and falls back to
+#: full static uploads.  Counted over a window, not as a streak: with a second
+#: reader on the HID stream (issue #11, the nzxt_kraken3 kernel driver) desyncs
+#: and refused setups interleave with frames that do land -- some of them
+#: garbled -- so a consecutive count never got there.
 #: Issue #9's desync on every frame still trips it after 5 frames, below
 #: :data:`_LCD_DESYNC_RECONNECT_THRESHOLD` on purpose -- fall back before
 #: escalating to a reconnect.
@@ -172,21 +184,25 @@ _NZXT_VENDOR_ID = 0x1E71
 # oversized GIF, a missing/non-image path, an out-of-range value).  These must NOT
 # mark the device disconnected (which would cause a spurious reconnect storm), so
 # they are caught and turned into a plain ``False`` return.  Pillow's
-# ``UnidentifiedImageError`` (raised by ``Image.open`` on a non-image) is added
-# when Pillow is importable; it subclasses ``OSError`` but is a validation error,
-# not a device-I/O error, so it is matched here *before* the broad ``Exception``
-# handler that does disconnect.
+# ``UnidentifiedImageError`` (raised by ``Image.open`` on a non-image) subclasses
+# ``OSError`` but is a validation error, not a device-I/O error, so it is matched
+# here *before* the broad ``Exception`` handler that does disconnect.
 _RECOVERABLE_SCREEN_ERRORS: tuple[type[BaseException], ...] = (
     AssertionError,
     FileNotFoundError,
     ValueError,
+    UnidentifiedImageError,
 )
-try:  # pragma: no cover - Pillow is a backend dependency but guard anyway
-    from PIL import UnidentifiedImageError as _UnidentifiedImageError
 
-    _RECOVERABLE_SCREEN_ERRORS = _RECOVERABLE_SCREEN_ERRORS + (_UnidentifiedImageError,)
-except Exception:  # pragma: no cover - Pillow missing/old
-    pass
+#: ``_switch_bucket`` mode that shows the firmware liquid screen; the driver uses
+#: it to free the active bucket, so the LCD switch guard never blocks it.
+_LIQUID_SWITCH_MODE = 0x2
+#: ``_switch_bucket`` mode that shows a data (image) bucket.
+_DATA_SWITCH_MODE = 0x4
+#: Orientations (degrees) the LCD accepts.
+_ORIENTATIONS = (0, 90, 180, 270)
+#: Shortest liquidctl ``(label, value[, unit])`` row we can parse.
+_MIN_STATUS_ROW = 2
 
 # Status / initialize label fragments (lower-cased substring matches).
 _LBL_LIQUID_TEMP = "liquid temperature"
@@ -243,8 +259,8 @@ _HUE2_MAX_ACCESSORIES_IN_CHANNEL = 6
 #: ``_FALLBACK_ACCESSORY_LEDS`` with a log line.
 _ACCESSORY_LED_COUNTS: dict[int, int] = {
     0x1E: 24,  # Kraken 2024 Elite Pump Ring
-    0x17: 8,   # F140 RGB Core (per-fan)
-    0x18: 8,   # F120 RGB Core (per-fan)
+    0x17: 8,  # F140 RGB Core (per-fan)
+    0x18: 8,  # F120 RGB Core (per-fan)
     0x1B: 24,  # RGB Core radiator-kit aggregate (HW-CONFIRMED 2026-06-02: our unit
     #            reports a single 0x1B on the fan channel; 24-LED frames light the
     #            entire chain — see PROTOCOL.md §11)
@@ -265,12 +281,85 @@ _FALLBACK_LED_COUNTS: dict[str, int] = {"ring": 24, "fans": 24}
 #: between the two 16-byte templates is this byte.
 _APPLY_VARIANTS: tuple[tuple[int, ...], ...] = (
     # OpenRGB SendApply (verbatim): byte 0x07 = 0x28.  DEFAULT.
-    (0x22, 0xA0, 0x00, 0x00, 0x01, 0x00, 0x00, 0x28, 0x00, 0x00, 0x80, 0x00, 0x32, 0x00, 0x00, 0x01),
+    tuple(bytes.fromhex("22a0 0000 0100 0028 0000 8000 3200 0001")),
     # liquidctl super-fixed apply: byte 0x07 = 0x08.
-    (0x22, 0xA0, 0x00, 0x00, 0x01, 0x00, 0x00, 0x08, 0x00, 0x00, 0x80, 0x00, 0x32, 0x00, 0x00, 0x01),
+    tuple(bytes.fromhex("22a0 0000 0100 0008 0000 8000 3200 0001")),
 )
 #: Byte index of the channel mask inside an apply template.
 _APPLY_MASK_OFFSET = 2
+
+#: liquidctl driver class of the NZXT 2023 RGB Controller (1e71:2012 / 1e71:2021),
+#: the separate box carrying the fan RGB on 2023 Kraken setups (the pump has no
+#: LEDs).  Matched by name: liquidctl < 1.16 has no such driver.
+_RGB_CONTROLLER_DRIVER = "Nzxt2023RgbController"
+#: The controller's apply packet as liquidctl's driver sends it (byte 7 = 0x08).
+_RGB_CONTROLLER_APPLY_VARIANT = 1
+#: liquidctl always sends this controller a 40-LED frame, unused LEDs dark.
+_RGB_CONTROLLER_FRAME_LEDS = 40
+
+
+class _HidHandle(Protocol):
+    """The hidapi handle a liquidctl driver exposes as ``.device``."""
+
+    def write(self, data: list[int]) -> object: ...
+
+
+@runtime_checkable
+class _RgbDriver(Protocol):
+    """The parts of liquidctl's ``Nzxt2023RgbController`` the app uses."""
+
+    @property
+    def device(self) -> _HidHandle: ...
+
+    def connect(self) -> object: ...
+
+    def initialize(self) -> object: ...
+
+    def disconnect(self) -> object: ...
+
+
+class _KrakenDriver(Protocol):
+    """The lifecycle calls every liquidctl driver the app opens provides."""
+
+    def connect(self) -> object: ...
+
+    def initialize(self) -> object: ...
+
+    def disconnect(self) -> object: ...
+
+
+class _LcdBucketDriver(Protocol):
+    """The kraken3 LCD bucket primitives the sensor-frame ring drives.
+
+    liquidctl has no public API for them (see :meth:`KrakenDevice.set_lcd_sensor_frame`).
+    """
+
+    bulk_buffer_size: int
+
+    def _prepare_static_file(self, path: str, rotation: int) -> bytes: ...
+
+    def _write_then_read(self, data: list[int]) -> object: ...
+
+    def _write(self, data: list[int]) -> object: ...
+
+    def _bulk_write(self, data: list[int]) -> object: ...
+
+    def _delete_bucket(self, index: int) -> bool: ...
+
+    def _setup_bucket(self, start: int, end: int, address: list[int], size: list[int]) -> bool: ...
+
+    def _switch_bucket(self, index: int) -> bool: ...
+
+
+@dataclass(frozen=True)
+class _RingFrame:
+    """One sensor frame ready for the bucket ring."""
+
+    data: bytes
+    #: The driver's static bulk-transfer header (magic + ``[0x02, 0, 0, 0]`` + len32).
+    header: list[int]
+    #: Bucket memory the frame needs, in 1024-byte units.
+    size: int
 
 
 @dataclass
@@ -304,7 +393,7 @@ class DeviceStatus:
     timestamp: float  # time.monotonic()
 
     @classmethod
-    def disconnected(cls) -> "DeviceStatus":
+    def disconnected(cls) -> DeviceStatus:
         """Return an all-``None`` snapshot flagged as disconnected."""
         return cls(
             liquid_temp=None,
@@ -370,6 +459,11 @@ class KrakenDevice:
         #: (no raw dump from a real 3012 exists yet).  ``None`` until a reply with
         #: the ``0x21 0x03`` prefix has been read.
         self.last_lighting_reply: list[int] | None = None
+        #: NZXT 2023 RGB Controller that drives the ``fans`` channel instead of
+        #: the cooler (2023 Kraken setups); ``None`` when absent.
+        self._rgb_dev: _RgbDriver | None = None
+        #: ``(wire mask, LED count)`` of each controller channel with LEDs, in order.
+        self._rgb_channels: list[tuple[int, int]] = []
         #: Watches the driver logger for swallowed LCD bucket failures so uploads
         #: can self-heal (installed once, lazily, in :meth:`_set_screen`).
         self._bucket_watcher: _BucketFailureWatcher | None = None
@@ -422,7 +516,7 @@ class KrakenDevice:
             logging.getLogger(_DRIVER_LOGGER_NAME).addHandler(self._bucket_watcher)
         return self._bucket_watcher
 
-    def _install_lcd_switch_guard(self, dev: Any) -> None:
+    def _install_lcd_switch_guard(self) -> None:
         """Wrap the driver's bucket setup/switch so a bad frame never displays.
 
         The kraken3 image-upload path (``_send_data``) switches the panel to the
@@ -435,9 +529,10 @@ class KrakenDevice:
         (mode ``0x2``) is deliberately NOT blocked -- it is required to free the
         active bucket during a clear. Outside guarded uploads (e.g. an explicit
         liquid-mode request) both pass straight through. No-op if the private
-        primitives are absent.
+        primitives are absent.  Caller holds the lock.
         """
-        if getattr(dev, "_ok_switch_guard_installed", False):
+        dev = self._dev
+        if dev is None or getattr(dev, "_ok_switch_guard_installed", False):
             return
         if not (hasattr(dev, "_setup_bucket") and hasattr(dev, "_switch_bucket")):
             logger.debug("LCD switch guard not installed: driver primitives absent")
@@ -445,22 +540,27 @@ class KrakenDevice:
         orig_setup = dev._setup_bucket
         orig_switch = dev._switch_bucket
 
-        def guarded_setup(start_index, end_index, mem_start, mem_size):
+        def guarded_setup(
+            start_index: int, end_index: int, mem_start: list[int], mem_size: list[int]
+        ) -> object:
             ok = orig_setup(start_index, end_index, mem_start, mem_size)
             if self._lcd_guard_active:
                 self._lcd_setup_ok[start_index] = bool(ok)
             return ok
 
-        def guarded_switch(bucket_index, mode=0x4):
-            # NB: we must NOT suppress the mode 0x2 (liquid) switch -- the driver
-            # uses it inside _delete_all_buckets to move the panel off the active
-            # data bucket so it can be freed; blocking it leaves memory full and
-            # every later upload fails (permanent dark). We only refuse switching
-            # to a *data* bucket whose setup failed, so a contention-failed frame
-            # holds the last good image instead of flashing on screen.
-            if self._lcd_guard_active and mode != 0x2:
-                if not self._lcd_setup_ok.get(bucket_index, True):
-                    return False
+        def guarded_switch(bucket_index: int, mode: int = _DATA_SWITCH_MODE) -> object:
+            # NB: we must NOT suppress the liquid switch -- the driver uses it
+            # inside _delete_all_buckets to move the panel off the active data
+            # bucket so it can be freed; blocking it leaves memory full and every
+            # later upload fails (permanent dark). We only refuse switching to a
+            # *data* bucket whose setup failed, so a contention-failed frame holds
+            # the last good image instead of flashing on screen.
+            if (
+                self._lcd_guard_active
+                and mode != _LIQUID_SWITCH_MODE
+                and not self._lcd_setup_ok.get(bucket_index, True)
+            ):
+                return False
             return orig_switch(bucket_index, mode)
 
         dev._setup_bucket = guarded_setup
@@ -483,32 +583,9 @@ class KrakenDevice:
             if self._connected and self._dev is not None:
                 return True
 
-            # Lazy import: importing this module must never touch hardware.
-            try:
-                from liquidctl import find_liquidctl_devices
-                from liquidctl.driver.kraken3 import KrakenZ3
-            except Exception:
-                logger.exception("liquidctl is not importable; cannot connect")
-                self._mark_disconnected()
-                return False
-
-            try:
-                candidates = list(find_liquidctl_devices())
-            except Exception:
-                logger.exception("find_liquidctl_devices() failed")
-                self._mark_disconnected()
-                return False
-
-            chosen = None
-            for dev in candidates:
-                try:
-                    vendor_id = getattr(dev, "vendor_id", None)
-                except Exception:  # pragma: no cover - defensive
-                    vendor_id = None
-                if isinstance(dev, KrakenZ3) and vendor_id == _NZXT_VENDOR_ID:
-                    chosen = dev
-                    break
-
+            found = _enumerate_liquidctl()
+            candidates = found[0] if found is not None else []
+            chosen = _find_kraken(*found) if found is not None else None
             if chosen is None:
                 logger.warning(
                     "No NZXT Kraken Z3 device found among %d liquidctl device(s)",
@@ -517,58 +594,10 @@ class KrakenDevice:
                 self._mark_disconnected()
                 return False
 
-            try:
-                chosen.connect()
-            except Exception:
-                logger.exception("Failed to connect() to the Kraken device")
-                self._safe_disconnect(chosen)
-                self._mark_disconnected()
+            opened, init_status = self._open_driver(chosen)
+            if not opened:
                 return False
-
-            try:
-                init_status = chosen.initialize()
-            except Exception:
-                logger.exception("Failed to initialize() the Kraken device")
-                self._safe_disconnect(chosen)
-                self._mark_disconnected()
-                return False
-
-            self._dev = chosen
-            self._connected = True
-            self._description = str(getattr(chosen, "description", "") or "")
-            try:
-                self.product_id = int(getattr(chosen, "product_id", None))
-            except (TypeError, ValueError):
-                self.product_id = None
-            hwmon = getattr(chosen, "_hwmon", None)
-            self.kernel_driver = (getattr(hwmon, "driver", None) or "nzxt_kraken3") if hwmon else None
-            self._lcd_ring_recent.clear()
-            # Fresh handles: let the hwmon path prove itself again (a udev rule
-            # may have been installed since).
-            self._hwmon_direct = False
-            self._install_lcd_switch_guard(chosen)
-            # Fresh device: no ring slot is displayed yet, and the panel is in its
-            # firmware-stored display mode -- force a full re-init on the first
-            # streamed frame so image display mode is established cleanly.
-            self._lcd_ring_pos = None
-            self._lcd_stream_needs_reinit = True
-            # Fresh handles: give the bulk interface another chance.
-            self._lcd_bulk_unavailable = False
-            self._apply_init_status(init_status)
-            logger.info(
-                "Connected to %s (fw=%s, brightness=%d%%, orientation=%d°)",
-                self._description or "Kraken device",
-                self.firmware_version or "?",
-                self.lcd_brightness,
-                self.lcd_orientation,
-            )
-            if self.kernel_driver and self.lcd_stream_mode == "auto":
-                logger.info(
-                    "%s kernel driver is bound to the cooler; streaming sensor frames "
-                    "as full static uploads (blacklist the module to use the "
-                    "flicker-free ring, see README)",
-                    self.kernel_driver,
-                )
+            self._adopt_driver(chosen, init_status)
 
             # Best-effort lighting discovery (PROTOCOL.md §3 step 2 / §6).  A
             # failure here must NOT fail the connection: lighting is optional and
@@ -579,7 +608,103 @@ class KrakenDevice:
             # live ``_connected`` flag rather than a bare ``True`` so the result is
             # always honest about the connection state.
             self.query_lighting_info()
+            self._attach_rgb_controller(_find_rgb_controller(candidates))
             return self._connected
+
+    def _open_driver(self, chosen: _KrakenDriver) -> tuple[bool, object]:
+        """``connect()`` + ``initialize()`` the chosen driver; ``(ok, init status)``.
+
+        On failure the driver's handles are released and the device is left
+        disconnected.  Caller holds the lock.
+        """
+        try:
+            chosen.connect()
+        except Exception:
+            logger.exception("Failed to connect() to the Kraken device")
+            self._safe_release(chosen)
+            self._mark_disconnected()
+            return False, None
+        try:
+            init_status = chosen.initialize()
+        except Exception:
+            logger.exception("Failed to initialize() the Kraken device")
+            self._safe_release(chosen)
+            self._mark_disconnected()
+            return False, None
+        return True, init_status
+
+    def _pair_bulk_interface(self) -> None:
+        """Open the LCD bulk interface when liquidctl failed to pair it.
+
+        liquidctl pairs it by an exact serial-number match, but the 2023 Elite
+        reports a binary serial that pyusb returns with trailing NULs and
+        hidapi without, so ``bulk_device`` stays ``None`` and every image upload
+        fails with "Cannot find bulk out device".  Pair again with the NULs
+        stripped.  Caller holds the lock.
+        """
+        dev = self._dev
+        if dev is None or getattr(dev, "bulk_device", True) is not None:
+            return
+        serial = str(getattr(dev.device, "serial_number", "") or "").rstrip("\x00")
+        if not serial:
+            return
+        try:
+            usb_driver = importlib.import_module("liquidctl.driver.usb")
+            handles = usb_driver.PyUsbDevice.enumerate(dev.vendor_id, dev.product_id)
+            match = next(
+                (h for h in handles if str(h.serial_number or "").rstrip("\x00") == serial),
+                None,
+            )
+            if match is None:
+                return
+            match.open()
+        except _BULK_PAIR_ERRORS as exc:
+            logger.warning("LCD bulk interface could not be opened (%s)", exc)
+            return
+        dev.bulk_device = match
+        logger.info("LCD bulk interface paired by serial number without trailing NULs")
+
+    def _adopt_driver(self, chosen: _KrakenDriver, init_status: object) -> None:
+        """Make the freshly opened ``chosen`` driver the live device.
+
+        Resets every per-connection latch (fresh handles get a fresh chance)
+        and caches what ``initialize()`` reported.  Caller holds the lock.
+        """
+        self._dev = chosen
+        self._connected = True
+        self._description = str(getattr(chosen, "description", "") or "")
+        product_id = getattr(chosen, "product_id", None)
+        self.product_id = product_id if isinstance(product_id, int) else None
+        hwmon = getattr(chosen, "_hwmon", None)
+        self.kernel_driver = (getattr(hwmon, "driver", None) or "nzxt_kraken3") if hwmon else None
+        self._lcd_ring_recent.clear()
+        # Fresh handles: let the hwmon path prove itself again (a udev rule
+        # may have been installed since).
+        self._hwmon_direct = False
+        self._pair_bulk_interface()
+        self._install_lcd_switch_guard()
+        # Fresh device: no ring slot is displayed yet, and the panel is in its
+        # firmware-stored display mode -- force a full re-init on the first
+        # streamed frame so image display mode is established cleanly.
+        self._lcd_ring_pos = None
+        self._lcd_stream_needs_reinit = True
+        # Fresh handles: give the bulk interface another chance.
+        self._lcd_bulk_unavailable = False
+        self._apply_init_status(init_status)
+        logger.info(
+            "Connected to %s (fw=%s, brightness=%d%%, orientation=%d°)",
+            self._description or "Kraken device",
+            self.firmware_version or "?",
+            self.lcd_brightness,
+            self.lcd_orientation,
+        )
+        if self.kernel_driver and self.lcd_stream_mode == "auto":
+            logger.info(
+                "%s kernel driver is bound to the cooler; streaming sensor frames "
+                "as full static uploads (blacklist the module to use the "
+                "flicker-free ring, see README)",
+                self.kernel_driver,
+            )
 
     def disconnect(self) -> None:
         """Disconnect from the device if connected.  Always safe to call."""
@@ -657,15 +782,13 @@ class KrakenDevice:
                     channel,
                     list(points),
                 )
-                return True
             except Exception:
-                logger.exception(
-                    "set_speed_profile(%s, %r) failed", channel, points
-                )
+                logger.exception("set_speed_profile(%s, %r) failed", channel, points)
                 self._mark_disconnected()
                 return False
+            return True
 
-    def _duty_write(self, what: str, call: Any, *args: Any) -> None:
+    def _duty_write(self, what: str, call: Callable[..., object], *args: object) -> None:
         """Run a driver duty write, surviving a root-only hwmon sysfs.
 
         With the ``nzxt_kraken3`` kernel driver bound, liquidctl writes duty
@@ -709,14 +832,12 @@ class KrakenDevice:
                     channel,
                     clamped,
                 )
-                logger.info("Set %s fixed speed to %d%%", channel, clamped)
-                return True
             except Exception:
-                logger.exception(
-                    "set_fixed_speed(%s, %d) failed", channel, clamped
-                )
+                logger.exception("set_fixed_speed(%s, %d) failed", channel, clamped)
                 self._mark_disconnected()
                 return False
+            logger.info("Set %s fixed speed to %d%%", channel, clamped)
+            return True
 
     # --------------------------------------------------------------------- LCD
     def set_lcd_brightness(self, value: int) -> bool:
@@ -731,7 +852,7 @@ class KrakenDevice:
     def set_lcd_orientation(self, degrees: int) -> bool:
         """Set LCD orientation (0/90/180/270 °).  Updates :attr:`lcd_orientation`."""
         deg = int(degrees)
-        if deg not in (0, 90, 180, 270):
+        if deg not in _ORIENTATIONS:
             logger.warning("Invalid LCD orientation %r; ignoring", degrees)
             return False
         if self._set_screen("orientation", deg):
@@ -816,6 +937,41 @@ class KrakenDevice:
         primitives this relies on (it pins liquidctl, so they are present).
         Returns ``True`` only when a new frame reached the panel.
         """
+        shortcut = self._sensor_frame_shortcut(image_path)
+        if shortcut is not None:
+            return shortcut
+        with self._lock:
+            if self._dev is None or not self._connected:
+                logger.warning("set_lcd_sensor_frame: device not connected")
+                return False
+            dev = self._dev
+            if not all(hasattr(dev, n) for n in self._DB_PRIMITIVES) or (
+                getattr(dev, "bulk_device", None) is None
+            ):
+                logger.debug("double-buffer primitives unavailable; using set_lcd_static")
+                return self._set_screen("static", str(image_path))
+            frame = _prepare_ring_frame(dev, image_path)
+            if frame is None:
+                return False
+            # Ring of N CONTIGUOUS, non-overlapping slots, each exactly one frame
+            # wide (``frame.size`` -- raw RGBA, constant for a given resolution),
+            # packed back-to-back from offset 0 (slot i at i*size), mirroring the
+            # original adjacent two-buffer layout: the firmware accepts contiguous
+            # bucket memory but rejects a setup that leaves a GAP (an earlier
+            # attempt that spaced slots across all memory failed setup on every
+            # non-zero slot -> every frame fell back to set_screen("static"),
+            # i.e. a full per-frame reload).
+            if _LCD_RING_BUCKETS * frame.size >= _LCD_TOTAL_MEMORY:
+                logger.debug("frame too big to fit the bucket ring; using set_lcd_static")
+                return self._set_screen("static", str(image_path))
+            return self._send_ring_frame(dev, frame)
+
+    def _sensor_frame_shortcut(self, image_path: str) -> bool | None:
+        """Handle a sensor frame that must not go through the bucket ring.
+
+        Returns the frame's result when it was skipped or sent another way, or
+        ``None`` when the caller should stream it through the ring.
+        """
         # First frame after a fresh connect, a liquid/static/gif switch, or a
         # self-heal: re-establish the panel's image display mode.  A plain static
         # re-push only does a mode-0x4 bucket switch -- the very op that silently
@@ -850,151 +1006,142 @@ class KrakenDevice:
             # Z53/Z63/Z73 and the nzxt_kraken3-bound Kraken 360 run stably on
             # (issues #8/#9: 2349 frames, zero errors, on a Z73 fw 5.11.0).
             return self._set_screen("static", str(image_path))
-        with self._lock:
-            if self._dev is None or not self._connected:
-                logger.warning("set_lcd_sensor_frame: device not connected")
-                return False
-            dev = self._dev
-            if not all(hasattr(dev, n) for n in self._DB_PRIMITIVES) or (
-                getattr(dev, "bulk_device", None) is None
-            ):
-                logger.debug("double-buffer primitives unavailable; using set_lcd_static")
-                return self._set_screen("static", str(image_path))
+        return None
 
-            try:
-                data = dev._prepare_static_file(str(image_path), getattr(dev, "orientation", 0))
-            except _RECOVERABLE_SCREEN_ERRORS as exc:
-                logger.warning("sensor frame: image prepare failed (%s)", exc)
-                return False
-            except Exception:
-                logger.exception("sensor frame: image prepare crashed")
-                return False
+    def _send_ring_frame(self, dev: _LcdBucketDriver, frame: _RingFrame) -> bool:
+        """Write ``frame`` to the next ring slot, turning driver errors into ``False``.
 
-            # Replicate the driver's static bulk-transfer framing (set_screen
-            # "static" -> _send_data with bulkInfo [0x02, 0,0,0] + len32).
-            bulk_info = [0x02, 0x0, 0x0, 0x0] + list(len(data).to_bytes(4, "little"))
-            header = [0x12, 0xFA, 0x01, 0xE8, 0xAB, 0xCD, 0xEF, 0x98, 0x76, 0x54, 0x32, 0x10] + bulk_info
-            data_size = math.ceil((len(header) + len(data)) / 1024)
+        Caller holds the lock.
+        """
+        try:
+            sent = self._write_ring_slot(dev, frame)
+        except AssertionError as exc:
+            self._on_ring_assertion(exc)
+            return False
+        except _USB_ERRORS as exc:
+            self._on_ring_usb_error(exc)
+            return False
+        except Exception:
+            logger.exception("sensor frame: bulk transfer failed; marking disconnected")
+            self._mark_disconnected()
+            return False
+        return sent
 
-            # Ring of N CONTIGUOUS, non-overlapping slots, each exactly one frame
-            # wide (``data_size`` -- raw RGBA, constant for a given resolution).
-            # Advance to the next slot (the OLDEST, written N-1 frames ago) so we
-            # never reuse the bucket currently on screen even if our pointer has
-            # drifted from the firmware's after a silent switch de-sync. Slots are
-            # packed back-to-back from offset 0 (slot i at i*data_size), mirroring
-            # the original adjacent two-buffer layout: the firmware accepts
-            # contiguous bucket memory but rejects a setup that leaves a GAP (an
-            # earlier attempt that spaced slots across all memory failed setup on
-            # every non-zero slot -> every frame fell back to set_screen("static"),
-            # i.e. a full per-frame reload).
-            if _LCD_RING_BUCKETS * data_size >= _LCD_TOTAL_MEMORY:
-                logger.debug("frame too big to fit the bucket ring; using set_lcd_static")
-                return self._set_screen("static", str(image_path))
-            prev = self._lcd_ring_pos
-            target = 0 if prev is None else (prev + 1) % _LCD_RING_BUCKETS
+    def _write_ring_slot(self, dev: _LcdBucketDriver, frame: _RingFrame) -> bool:
+        """Upload ``frame`` into the OLDEST ring slot and switch the panel to it.
 
-            try:
-                dev._write_then_read([0x36, 0x03])  # transfer preamble (per _send_data)
-                # Reuse the OLDEST ring slot (target); with N>=3 it is never the
-                # displayed one, so the panel keeps its current frame throughout.
-                # A refused delete (firmware status 0x09) means this slot is not
-                # ours to reuse -- it is what the panel is showing, e.g. after a
-                # full set_screen("static") fallback landed there.  The setup that
-                # follows would be refused too (0x04), so step to the next slot
-                # within this same frame.  Abandoning the frame after the preamble
-                # instead blanks the panel until the next frame lands (issue #11:
-                # a ~2 s black flash every 20-60 s on the 2024 Elite).  If the
-                # next slot is refused as well, hold the frame and record the
-                # slot as our position: the next frame then advances off it.
-                # Without that the ring pins to one bucket and every frame fails,
-                # which trips the reconnect threshold in a loop.
-                if not dev._delete_bucket(target):
-                    refused = target
-                    target = (target + 1) % _LCD_RING_BUCKETS
-                    if target == prev or not dev._delete_bucket(target):
-                        self._lcd_ring_pos = target if target != prev else refused
-                        return self._note_lcd_frame_stuck(
-                            "delete bucket %d" % refused, trouble=False
-                        )
-                    logger.debug(
-                        "sensor frame: bucket %d in use; writing bucket %d instead",
-                        refused,
-                        target,
-                    )
-                mem_offset = target * data_size
-                if not dev._setup_bucket(
-                    target,
-                    target + 1,
-                    list(mem_offset.to_bytes(2, "little")),
-                    list(data_size.to_bytes(2, "little")),
-                ):
-                    return self._note_lcd_frame_stuck("setup bucket %d" % target)
-                dev._write_then_read([0x36, 0x01, target])  # begin data transfer
-                dev._bulk_write(header)
-                for i in range(0, len(data), dev.bulk_buffer_size):
-                    dev._bulk_write(list(data[i : i + dev.bulk_buffer_size]))
-                dev._write([0x36, 0x02])  # end data transfer
-                if not dev._switch_bucket(target):
-                    return self._note_lcd_frame_stuck("switch to bucket %d" % target)
-                self._lcd_ring_pos = target
-                self._lcd_consec_fail = 0  # frame reached the panel; clear streaks
-                self._lcd_desync_consec = 0
-                self._note_ring_outcome(held=False)
-                return True
-            except AssertionError as exc:
-                # liquidctl asserts "missing messages" when the reply it is
-                # waiting for gets crowded out of its 12-report read budget by
-                # other traffic on the shared HID stream (firmware error bursts,
-                # streamed status, a reply we never consumed).  The cooler is
-                # healthy; the read stream is just out of step.  Disconnecting
-                # costs a full reconnect whose own init burst provokes the next
-                # desync -- the storm this used to produce.  Flush the stale
-                # reports so the next exchange starts clean, and hold the frame.
-                if _DESYNC_MARKER not in str(exc):
-                    logger.exception("sensor frame: unexpected assertion; marking disconnected")
-                    self._mark_disconnected()
-                    return False
-                self._flush_hid_reports("sensor frame")
-                self._lcd_desync_consec += 1
-                if self._note_ring_outcome(held=True):
-                    self._lcd_desync_consec = 0
-                elif self._lcd_desync_consec >= _LCD_DESYNC_RECONNECT_THRESHOLD:
-                    logger.warning(
-                        "LCD HID stream desynced %d× in a row despite flushing; "
-                        "reconnecting to resync",
-                        self._lcd_desync_consec,
-                    )
-                    self._lcd_desync_consec = 0
-                    self._mark_disconnected()
-                else:
-                    logger.warning(
-                        "sensor frame: HID read desync (%s); flushed, holding frame (%d/%d)",
-                        exc,
-                        self._lcd_desync_consec,
-                        _LCD_DESYNC_RECONNECT_THRESHOLD,
-                    )
-                return False
-            except _USB_ERRORS as exc:
-                # Same discrimination as _set_screen: a bulk claim/permission
-                # failure is not a dead device -- latch uploads off and keep the
-                # HID side (cooling/lighting) connected instead of storming.
-                if getattr(exc, "errno", None) in (errno.EBUSY, errno.EACCES):
-                    self._lcd_bulk_unavailable = True
-                    logger.warning(
-                        "sensor frame: LCD bulk interface unavailable (%s); "
-                        "disabling LCD image uploads, device stays connected",
-                        exc,
-                    )
-                    return False
-                logger.exception("sensor frame: bulk transfer failed; marking disconnected")
-                self._mark_disconnected()
-                return False
-            except Exception:
-                logger.exception("sensor frame: bulk transfer failed; marking disconnected")
-                self._mark_disconnected()
-                return False
+        Returns ``False`` (frame held, previous one stays up) when the firmware
+        refuses a step.  Raises whatever the driver raises.  Caller holds the lock.
+        """
+        dev._write_then_read([0x36, 0x03])  # transfer preamble (per _send_data)
+        target = self._claim_ring_slot(dev)
+        if target is None:
+            return False
+        mem_offset = target * frame.size
+        if not dev._setup_bucket(
+            target,
+            target + 1,
+            list(mem_offset.to_bytes(2, "little")),
+            list(frame.size.to_bytes(2, "little")),
+        ):
+            return self._note_lcd_frame_stuck(f"setup bucket {target}")
+        dev._write_then_read([0x36, 0x01, target])  # begin data transfer
+        dev._bulk_write(frame.header)
+        for i in range(0, len(frame.data), dev.bulk_buffer_size):
+            dev._bulk_write(list(frame.data[i : i + dev.bulk_buffer_size]))
+        dev._write([0x36, 0x02])  # end data transfer
+        if not dev._switch_bucket(target):
+            return self._note_lcd_frame_stuck(f"switch to bucket {target}")
+        self._lcd_ring_pos = target
+        self._lcd_consec_fail = 0  # frame reached the panel; clear streaks
+        self._lcd_desync_consec = 0
+        self._note_ring_outcome(held=False)
+        return True
 
-    def _note_lcd_frame_stuck(self, what: str, trouble: bool = True) -> bool:
+    def _claim_ring_slot(self, dev: _LcdBucketDriver) -> int | None:
+        """Free the ring slot to write next; ``None`` when the frame must be held.
+
+        Advances to the next slot (the OLDEST, written N-1 frames ago); with
+        N>=3 it is never the displayed one, so the panel keeps its current frame
+        even if our pointer drifted from the firmware's after a silent switch
+        de-sync.  A refused delete (firmware status 0x09) means this slot is not
+        ours to reuse -- it is what the panel is showing, e.g. after a full
+        set_screen("static") fallback landed there.  The setup that follows would
+        be refused too (0x04), so step to the next slot within this same frame.
+        Abandoning the frame after the preamble instead blanks the panel until
+        the next frame lands (issue #11: a ~2 s black flash every 20-60 s on the
+        2024 Elite).  If the next slot is refused as well, hold the frame and
+        record the slot as our position: the next frame then advances off it.
+        Without that the ring pins to one bucket and every frame fails, which
+        trips the reconnect threshold in a loop.
+        """
+        prev = self._lcd_ring_pos
+        target = 0 if prev is None else (prev + 1) % _LCD_RING_BUCKETS
+        if dev._delete_bucket(target):
+            return target
+        refused = target
+        target = (target + 1) % _LCD_RING_BUCKETS
+        if target == prev or not dev._delete_bucket(target):
+            self._lcd_ring_pos = target if target != prev else refused
+            self._note_lcd_frame_stuck(f"delete bucket {refused}", trouble=False)
+            return None
+        logger.debug("sensor frame: bucket %d in use; writing bucket %d instead", refused, target)
+        return target
+
+    def _on_ring_assertion(self, exc: AssertionError) -> None:
+        """Handle an ``AssertionError`` from a ring upload.  Caller holds the lock.
+
+        liquidctl asserts "missing messages" when the reply it is waiting for
+        gets crowded out of its 12-report read budget by other traffic on the
+        shared HID stream (firmware error bursts, streamed status, a reply we
+        never consumed).  The cooler is healthy; the read stream is just out of
+        step.  Disconnecting costs a full reconnect whose own init burst provokes
+        the next desync -- the storm this used to produce.  Flush the stale
+        reports so the next exchange starts clean, and hold the frame.  Any
+        other assertion is unexpected and drops the device.
+        """
+        if _DESYNC_MARKER not in str(exc):
+            logger.error("sensor frame: unexpected assertion; marking disconnected", exc_info=exc)
+            self._mark_disconnected()
+            return
+        self._flush_hid_reports("sensor frame")
+        self._lcd_desync_consec += 1
+        if self._note_ring_outcome(held=True):
+            self._lcd_desync_consec = 0
+        elif self._lcd_desync_consec >= _LCD_DESYNC_RECONNECT_THRESHOLD:
+            logger.warning(
+                "LCD HID stream desynced %dx in a row despite flushing; reconnecting to resync",
+                self._lcd_desync_consec,
+            )
+            self._lcd_desync_consec = 0
+            self._mark_disconnected()
+        else:
+            logger.warning(
+                "sensor frame: HID read desync (%s); flushed, holding frame (%d/%d)",
+                exc,
+                self._lcd_desync_consec,
+                _LCD_DESYNC_RECONNECT_THRESHOLD,
+            )
+
+    def _on_ring_usb_error(self, exc: BaseException) -> None:
+        """Handle a pyusb error from a ring upload.  Caller holds the lock.
+
+        Same discrimination as :meth:`_set_screen`: a bulk claim/permission
+        failure is not a dead device -- latch uploads off and keep the HID side
+        (cooling/lighting) connected instead of storming.
+        """
+        if getattr(exc, "errno", None) in (errno.EBUSY, errno.EACCES):
+            self._lcd_bulk_unavailable = True
+            logger.warning(
+                "sensor frame: LCD bulk interface unavailable (%s); "
+                "disabling LCD image uploads, device stays connected",
+                exc,
+            )
+            return
+        logger.error("sensor frame: bulk transfer failed; marking disconnected", exc_info=exc)
+        self._mark_disconnected()
+
+    def _note_lcd_frame_stuck(self, what: str, *, trouble: bool = True) -> bool:
         """Record a held LCD frame; reconnect once the bucket memory is wedged.
 
         A few consecutive bucket setup/switch failures (firmware rejecting them
@@ -1017,7 +1164,7 @@ class KrakenDevice:
         self._lcd_consec_fail += 1
         if self._lcd_consec_fail >= _LCD_FAIL_RECONNECT_THRESHOLD:
             logger.warning(
-                "LCD %s failed %d× in a row (bucket memory wedged); reconnecting to recover",
+                "LCD %s failed %dx in a row (bucket memory wedged); reconnecting to recover",
                 what,
                 self._lcd_consec_fail,
             )
@@ -1036,7 +1183,7 @@ class KrakenDevice:
             )
         return False
 
-    def _note_ring_outcome(self, held: bool) -> bool:
+    def _note_ring_outcome(self, *, held: bool) -> bool:
         """Record a ring frame's outcome; in ``"auto"``, give the ring up once
         :data:`_LCD_RING_TROUBLE_FALLBACK` of the recent frames were held.
 
@@ -1049,8 +1196,8 @@ class KrakenDevice:
         if held_count < _LCD_RING_TROUBLE_FALLBACK:
             return False
         self._give_up_ring(
-            "%d of the last %d ring frames were held (HID desync or refused bucket)"
-            % (held_count, len(self._lcd_ring_recent))
+            f"{held_count} of the last {len(self._lcd_ring_recent)} ring frames were held "
+            "(HID desync or refused bucket)"
         )
         return True
 
@@ -1100,13 +1247,13 @@ class KrakenDevice:
             try:
                 # Private driver API (no public equivalent); pinned liquidctl
                 # version in the venv makes this dependable.
-                self._dev._delete_all_buckets()  # noqa: SLF001
-                logger.info("LCD media buckets cleared")
-                return True
+                self._dev._delete_all_buckets()
             except Exception:
                 logger.exception("clear_lcd_media failed")
                 self._mark_disconnected()
                 return False
+            logger.info("LCD media buckets cleared")
+            return True
 
     # ------------------------------------------------------------ LED lighting
     def query_lighting_info(self) -> LightingInfo | None:
@@ -1134,7 +1281,7 @@ class KrakenDevice:
                 # Clear stale reports before the request/reply exchange, exactly
                 # as kraken3.py does around its own request reads.
                 self._dev.device.clear_enqueued_reports()
-                self._lighting_write(_LIGHTING_INFO_REQUEST)
+                self._lighting_write(_LIGHTING_INFO_REQUEST, self._dev.device)
                 reply = self._lighting_read_until(_LIGHTING_INFO_REPLY_PREFIX)
             except Exception:
                 # Discovery is best-effort and explicitly non-fatal
@@ -1192,6 +1339,44 @@ class KrakenDevice:
             return info.led_counts[channel]
         return _FALLBACK_LED_COUNTS.get(channel, _FALLBACK_ACCESSORY_LEDS)
 
+    def _attach_rgb_controller(self, dev: _RgbDriver | None) -> None:
+        """Open an NZXT 2023 RGB Controller and route the ``fans`` channel to it.
+
+        Best-effort: when it cannot be opened or reports no LEDs, the fans
+        channel stays on the cooler as before.  Caller holds the lock.
+        """
+        if dev is None:
+            return
+        try:
+            dev.connect()
+            channels = _rgb_controller_channels(dev.initialize())
+        except Exception:
+            logger.exception("NZXT 2023 RGB Controller could not be opened; ignoring it")
+            self._safe_release(dev)
+            return
+        if not channels:
+            logger.info("NZXT 2023 RGB Controller reports no LED accessories; ignoring it")
+            self._safe_release(dev)
+            return
+        self._rgb_dev = dev
+        self._rgb_channels = [(mask, _accessory_leds(ids, "fans")) for mask, ids in channels]
+        info = self.lighting_info or LightingInfo(0, {}, {})
+        self.lighting_info = LightingInfo(
+            channel_count=info.channel_count,
+            accessories={
+                **info.accessories,
+                "fans": [i for _, ids in channels for i in ids],
+            },
+            led_counts={
+                **info.led_counts,
+                "fans": sum(n for _, n in self._rgb_channels),
+            },
+        )
+        logger.info(
+            "Fan lighting routed to the NZXT 2023 RGB Controller: %s",
+            ", ".join(f"mask 0x{mask:02x} = {n} LEDs" for mask, n in self._rgb_channels),
+        )
+
     def write_lighting_frame(
         self,
         channel: str,
@@ -1247,26 +1432,19 @@ class KrakenDevice:
 
         led_count = len(color_bytes) // _BYTES_PER_LED
 
-        # Packet 1: LEDs 0-19 (first 60 colour bytes).  Packet 2 (continuation)
-        # is sent ONLY when there are more than 20 LEDs (Quirk A).
-        packet1 = [0x22, 0x10, mask, 0x00] + color_bytes[:_COLOR_BYTES_PER_PACKET]
-        packet2: list[int] | None = None
-        if led_count > _LEDS_PER_PACKET:
-            packet2 = [0x22, 0x11, mask, 0x00] + color_bytes[_COLOR_BYTES_PER_PACKET:]
-
-        apply_packet = list(_APPLY_VARIANTS[apply_variant])
-        apply_packet[_APPLY_MASK_OFFSET] = mask
-
         with self._lock:
             if self._dev is None or not self._connected:
                 logger.warning("write_lighting_frame(%s): device not connected", channel)
                 return False
+            if channel == "fans" and self._rgb_dev is not None:
+                hid = self._rgb_dev.device
+                reports = _rgb_controller_reports(self._rgb_channels, color_bytes)
+            else:
+                hid = self._dev.device
+                reports = _direct_frame_reports(mask, color_bytes, apply_variant)
             try:
-                self._lighting_write(packet1)
-                if packet2 is not None:
-                    self._lighting_write(packet2)
-                self._lighting_write(apply_packet)
-                return True
+                for report in reports:
+                    self._lighting_write(report, hid)
             except Exception:
                 logger.exception(
                     "write_lighting_frame(%s, %d LEDs) failed; marking disconnected",
@@ -1275,9 +1453,10 @@ class KrakenDevice:
                 )
                 self._mark_disconnected()
                 return False
+            return True
 
-    def _lighting_write(self, data: list[int]) -> None:
-        """Send one HID OUT report through the driver's HID handle.
+    def _lighting_write(self, data: list[int], hid: _HidHandle) -> None:
+        """Send one HID OUT report through ``hid``.
 
         Mirrors kraken3.py ``_write``: right-zero-pad ``data`` to the 64-byte
         report length and hand the list to the underlying hidapi handle
@@ -1293,11 +1472,9 @@ class KrakenDevice:
             )
             data = data[:_LIGHTING_REPORT_LENGTH]
         padding = [0x00] * (_LIGHTING_REPORT_LENGTH - len(data))
-        self._dev.device.write(data + padding)
+        hid.write(data + padding)
 
-    def _lighting_read_until(
-        self, prefix: tuple[int, int]
-    ) -> list[int] | None:
+    def _lighting_read_until(self, prefix: tuple[int, int]) -> list[int] | None:
         """Read 64-byte IN reports until one starts with ``prefix``.
 
         Mirrors kraken3.py ``_read``/``_read_until`` semantics: read up to
@@ -1306,14 +1483,17 @@ class KrakenDevice:
         caller treats that as a non-fatal miss, NOT an I/O error).  Caller holds
         the lock; raises only on a genuine read I/O error.
         """
+        dev = self._dev
+        if dev is None:
+            return None
         for _ in range(_LIGHTING_MAX_READ_ATTEMPTS):
-            msg = list(self._dev.device.read(_LIGHTING_REPORT_LENGTH))
-            if len(msg) >= 2 and msg[0] == prefix[0] and msg[1] == prefix[1]:
+            msg = list(dev.device.read(_LIGHTING_REPORT_LENGTH))
+            if msg[: len(prefix)] == list(prefix):
                 return msg
         return None
 
     # ----------------------------------------------------------------- helpers
-    def _set_screen(self, mode: str, value: Any) -> bool:
+    def _set_screen(self, mode: str, value: int | str | None) -> bool:
         """Serialized ``dev.set_screen("lcd", mode, value)`` with error handling.
 
         ``value`` is passed as-is: int for brightness/orientation (the driver
@@ -1361,65 +1541,17 @@ class KrakenDevice:
                 #   * bucket-memory exhaustion (~every 30 frames) -- clear buckets
                 #     and retry (the guard suppresses the liquid switch, so even
                 #     this is flash-free).
-                if watcher is not None and watcher.failed:
-                    if not self._retry_lcd_upload(mode, value, watcher):
-                        return False
-                logger.info("LCD set_screen mode=%s value=%r ok", mode, value)
-                if is_data_upload:
-                    # A bulk upload just worked: clear any "bulk unavailable"
-                    # latch (e.g. after the user freed the interface).
-                    self._lcd_bulk_unavailable = False
-                return True
+                if (
+                    watcher is not None
+                    and watcher.failed
+                    and not self._retry_lcd_upload(mode, value, watcher)
+                ):
+                    return False
             except _RECOVERABLE_SCREEN_ERRORS as exc:
-                # Content/validation problem on a healthy device: surface it as a
-                # plain failure WITHOUT disconnecting.
-                logger.warning(
-                    "set_screen(lcd, %s, %r) rejected (recoverable): %s%s",
-                    mode,
-                    value,
-                    exc,
-                    (
-                        " -- another process is reading this device's HID node "
-                        "(a second OpenKraken instance, or another monitoring "
-                        "tool); the setting was not applied"
-                        if _DESYNC_MARKER in str(exc)
-                        else ""
-                    ),
-                )
-                if _DESYNC_MARKER in str(exc):
-                    # Not a content problem at all: the reply was crowded out of
-                    # liquidctl's read budget.  Leaving those reports queued makes
-                    # the next call fail identically, so drain them here -- this is
-                    # what turned a momentary desync into minutes of rejections.
-                    # Reached only once _set_screen_once has spent its retries.
-                    self._flush_hid_reports("set_screen")
+                self._on_screen_rejected(mode, value, exc)
                 return False
             except _USB_ERRORS as exc:
-                # Image/GIF uploads go over the separate USB *bulk* interface
-                # (pyusb).  A claim/permission failure there (EBUSY: another
-                # driver owns the interface, e.g. the "(broken)" 2023 Elite
-                # 0x300C variant; EACCES: no usbfs permission) does NOT mean the
-                # device is gone -- the HID side (cooling, lighting, brightness,
-                # liquid screen) still works.  Disconnecting here caused an
-                # infinite reconnect->reapply->fail storm (issue #1), so latch
-                # "LCD bulk unavailable" and stay connected.  Anything else
-                # (ENODEV/EIO/...) is a real I/O failure -> disconnect.
-                if getattr(exc, "errno", None) in (errno.EBUSY, errno.EACCES):
-                    if is_data_upload:
-                        # Only image/GIF uploads use the bulk interface; a
-                        # busy/denied HID write (rare) shouldn't latch them off.
-                        self._lcd_bulk_unavailable = True
-                    logger.warning(
-                        "set_screen(lcd, %s, %r): USB interface unavailable "
-                        "(%s); %sdevice stays connected",
-                        mode,
-                        value,
-                        exc,
-                        "disabling LCD image uploads, " if is_data_upload else "",
-                    )
-                    return False
-                logger.exception("set_screen(lcd, %s, %r) failed", mode, value)
-                self._mark_disconnected()
+                self._on_screen_usb_error(mode, value, exc, data_upload=is_data_upload)
                 return False
             except Exception:
                 logger.exception("set_screen(lcd, %s, %r) failed", mode, value)
@@ -1427,6 +1559,71 @@ class KrakenDevice:
                 return False
             finally:
                 self._lcd_guard_active = False
+            logger.info("LCD set_screen mode=%s value=%r ok", mode, value)
+            if is_data_upload:
+                # A bulk upload just worked: clear any "bulk unavailable"
+                # latch (e.g. after the user freed the interface).
+                self._lcd_bulk_unavailable = False
+            return True
+
+    def _on_screen_rejected(self, mode: str, value: int | str | None, exc: BaseException) -> None:
+        """Content/validation problem on a healthy device: log it, stay connected."""
+        desync = _DESYNC_MARKER in str(exc)
+        logger.warning(
+            "set_screen(lcd, %s, %r) rejected (recoverable): %s%s",
+            mode,
+            value,
+            exc,
+            (
+                " -- another process is reading this device's HID node "
+                "(a second OpenKraken instance, or another monitoring "
+                "tool); the setting was not applied"
+                if desync
+                else ""
+            ),
+        )
+        if desync:
+            # Not a content problem at all: the reply was crowded out of
+            # liquidctl's read budget.  Leaving those reports queued makes the
+            # next call fail identically, so drain them here -- this is what
+            # turned a momentary desync into minutes of rejections.  Reached
+            # only once _set_screen_once has spent its retries.
+            self._flush_hid_reports("set_screen")
+
+    def _on_screen_usb_error(
+        self,
+        mode: str,
+        value: int | str | None,
+        exc: BaseException,
+        *,
+        data_upload: bool,
+    ) -> None:
+        """Handle a pyusb error from ``set_screen``.  Caller holds the lock.
+
+        Image/GIF uploads go over the separate USB *bulk* interface (pyusb).  A
+        claim/permission failure there (EBUSY: another driver owns the
+        interface, e.g. the "(broken)" 2023 Elite 0x300C variant; EACCES: no
+        usbfs permission) does NOT mean the device is gone -- the HID side
+        (cooling, lighting, brightness, liquid screen) still works.
+        Disconnecting here caused an infinite reconnect->reapply->fail storm
+        (issue #1), so latch "LCD bulk unavailable" and stay connected.
+        Anything else (ENODEV/EIO/...) is a real I/O failure -> disconnect.
+        """
+        if getattr(exc, "errno", None) not in (errno.EBUSY, errno.EACCES):
+            logger.error("set_screen(lcd, %s, %r) failed", mode, value, exc_info=exc)
+            self._mark_disconnected()
+            return
+        if data_upload:
+            # Only image/GIF uploads use the bulk interface; a busy/denied HID
+            # write (rare) shouldn't latch them off.
+            self._lcd_bulk_unavailable = True
+        logger.warning(
+            "set_screen(lcd, %s, %r): USB interface unavailable (%s); %sdevice stays connected",
+            mode,
+            value,
+            exc,
+            "disabling LCD image uploads, " if data_upload else "",
+        )
 
     def _flush_hid_reports(self, where: str) -> None:
         """Drain reports still queued on the HID handle. Best-effort, never raises.
@@ -1435,12 +1632,15 @@ class KrakenDevice:
         crowded out of its 12-report budget, so whatever *is* queued is stale and
         would make the next exchange fail the same way. Caller holds the lock.
         """
+        dev = self._dev
+        if dev is None:
+            return
         try:
-            self._dev.device.clear_enqueued_reports()
-        except Exception:  # pragma: no cover - flush is best-effort
+            dev.device.clear_enqueued_reports()
+        except Exception:
             logger.debug("%s: report flush failed", where, exc_info=True)
 
-    def _set_screen_once(self, mode: str, value: Any) -> None:
+    def _set_screen_once(self, mode: str, value: int | str | None) -> None:
         """``dev.set_screen("lcd", mode, value)``, retried if its handshake starves.
 
         Caller holds the lock. Raises whatever the driver raises once the
@@ -1460,17 +1660,17 @@ class KrakenDevice:
         a dropped brightness/orientation is a one-shot setting that would
         otherwise be silently lost until the next apply.
         """
+        dev = self._dev
+        if dev is None:
+            msg = f"LCD {mode}: device not connected"
+            raise OSError(msg)
         for attempt in range(1, _LCD_HANDSHAKE_RETRIES + 1):
             try:
-                self._dev.set_screen("lcd", mode, value)
-                return
+                dev.set_screen("lcd", mode, value)
             except AssertionError as exc:
-                if (
-                    _DESYNC_MARKER not in str(exc)
-                    or attempt == _LCD_HANDSHAKE_RETRIES
-                ):
+                if _DESYNC_MARKER not in str(exc) or attempt == _LCD_HANDSHAKE_RETRIES:
                     raise
-                self._flush_hid_reports("LCD %s" % mode)
+                self._flush_hid_reports(f"LCD {mode}")
                 logger.debug(
                     "LCD %s: HID read desync (%s); flushed, retrying %d/%d",
                     mode,
@@ -1478,8 +1678,12 @@ class KrakenDevice:
                     attempt,
                     _LCD_HANDSHAKE_RETRIES,
                 )
+            else:
+                return
 
-    def _retry_lcd_upload(self, mode: str, value: Any, watcher: _BucketFailureWatcher) -> bool:
+    def _retry_lcd_upload(
+        self, mode: str, value: int | str | None, watcher: _BucketFailureWatcher
+    ) -> bool:
         """Recover a failed LCD upload. Caller holds the lock and ``watcher.failed``.
 
         First retries the upload as-is (cheap, no visible glitch) to ride out
@@ -1488,7 +1692,12 @@ class KrakenDevice:
         Returns ``True`` once an upload succeeds, ``False`` if all attempts fail.
         """
         for attempt in range(1, _LCD_PLAIN_RETRIES + 1):
-            logger.debug("LCD %s: upload failed; plain retry %d/%d", mode, attempt, _LCD_PLAIN_RETRIES)
+            logger.debug(
+                "LCD %s: upload failed; plain retry %d/%d",
+                mode,
+                attempt,
+                _LCD_PLAIN_RETRIES,
+            )
             watcher.reset()
             self._set_screen_once(mode, value)
             if not watcher.failed:
@@ -1501,7 +1710,8 @@ class KrakenDevice:
                 attempt,
                 _LCD_CLEAR_RETRIES,
             )
-            self._dev._delete_all_buckets()  # noqa: SLF001
+            if self._dev is not None:
+                self._dev._delete_all_buckets()
             watcher.reset()
             self._set_screen_once(mode, value)
             if not watcher.failed:
@@ -1520,7 +1730,7 @@ class KrakenDevice:
             return _clamp(duty_int, self.PUMP_DUTY_MIN, self.PUMP_DUTY_MAX)
         return _clamp(duty_int, self.FAN_DUTY_MIN, self.FAN_DUTY_MAX)
 
-    def _apply_init_status(self, init_status: Any) -> None:
+    def _apply_init_status(self, init_status: object) -> None:
         """Parse ``initialize()`` output (by label) into cached attributes."""
         parsed = _parse_tuples(init_status)
 
@@ -1535,7 +1745,7 @@ class KrakenDevice:
         orientation = _get_int(parsed, _LBL_LCD_ORIENTATION)
         if orientation is not None:
             # initialize() reports orientation already in degrees (0/90/180/270).
-            self.lcd_orientation = orientation if orientation in (0, 90, 180, 270) else 0
+            self.lcd_orientation = orientation if orientation in _ORIENTATIONS else 0
 
     def _mark_disconnected(self) -> None:
         """Tear down the current driver instance and reset connection state.
@@ -1555,9 +1765,14 @@ class KrakenDevice:
         self._description = ""
         if dev is not None:
             self._safe_release(dev)
+        rgb = self._rgb_dev
+        self._rgb_dev = None
+        self._rgb_channels = []
+        if rgb is not None:
+            self._safe_release(rgb)
 
     @staticmethod
-    def _safe_release(dev: Any) -> None:
+    def _safe_release(dev: _KrakenDriver) -> None:
         """Best-effort teardown of a driver instance's HID + bulk handles.
 
         Never raises.  Releases the bulk-out interface (pyusb ``release()`` on
@@ -1571,9 +1786,7 @@ class KrakenDevice:
         bulk = getattr(dev, "bulk_device", None)
         if bulk is None:
             return
-        releaser = getattr(bulk, "release", None) or getattr(
-            bulk, "close_winusb_device", None
-        )
+        releaser = getattr(bulk, "release", None) or getattr(bulk, "close_winusb_device", None)
         if releaser is None:
             return
         try:
@@ -1581,30 +1794,25 @@ class KrakenDevice:
         except Exception:
             logger.exception("Error while releasing bulk interface (ignored)")
 
-    # Backwards-compatible alias (older callers used ``_safe_disconnect``).
-    _safe_disconnect = _safe_release
-
 
 # --------------------------------------------------------------------------- #
 # Module-level parsing helpers for liquidctl ``(label, value, unit)`` tuples.
 # All match by case-insensitive label substring and never raise.
 # --------------------------------------------------------------------------- #
-def _parse_tuples(raw: Any) -> list[tuple[str, Any]]:
+def _parse_tuples(raw: object) -> list[tuple[str, object]]:
     """Coerce a liquidctl status/init list into ``[(lower_label, value), ...]``.
 
     Accepts the ``(label, value, unit)`` 3-tuples liquidctl emits (and tolerates
     2-tuples).  Returns an empty list for ``None`` or malformed input.
     """
-    result: list[tuple[str, Any]] = []
+    result: list[tuple[str, object]] = []
     if not raw:
         return result
-    try:
-        items = list(raw)
-    except TypeError:
+    if not isinstance(raw, Iterable):
         logger.warning("Cannot iterate status payload %r", type(raw))
         return result
-    for item in items:
-        if not isinstance(item, (list, tuple)) or len(item) < 2:
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) < _MIN_STATUS_ROW:
             continue
         label = item[0]
         value = item[1]
@@ -1614,7 +1822,7 @@ def _parse_tuples(raw: Any) -> list[tuple[str, Any]]:
     return result
 
 
-def _find(parsed: list[tuple[str, Any]], fragment: str) -> Any | None:
+def _find(parsed: list[tuple[str, object]], fragment: str) -> object | None:
     """Return the value whose label contains ``fragment`` (lower-cased), else None."""
     for label, value in parsed:
         if fragment in label:
@@ -1622,29 +1830,25 @@ def _find(parsed: list[tuple[str, Any]], fragment: str) -> Any | None:
     return None
 
 
-def _get_float(parsed: list[tuple[str, Any]], fragment: str) -> float | None:
+def _get_float(parsed: list[tuple[str, object]], fragment: str) -> float | None:
     value = _find(parsed, fragment)
     if value is None:
         return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        logger.warning("Expected float for %r, got %r", fragment, value)
-        return None
+    if isinstance(value, (int, float, str)):
+        try:
+            return float(value)
+        except ValueError:
+            pass
+    logger.warning("Expected float for %r, got %r", fragment, value)
+    return None
 
 
-def _get_int(parsed: list[tuple[str, Any]], fragment: str) -> int | None:
-    value = _find(parsed, fragment)
-    if value is None:
-        return None
-    try:
-        return int(round(float(value)))
-    except (TypeError, ValueError):
-        logger.warning("Expected int for %r, got %r", fragment, value)
-        return None
+def _get_int(parsed: list[tuple[str, object]], fragment: str) -> int | None:
+    value = _get_float(parsed, fragment)
+    return None if value is None else round(value)
 
 
-def _get_str(parsed: list[tuple[str, Any]], fragment: str) -> str | None:
+def _get_str(parsed: list[tuple[str, object]], fragment: str) -> str | None:
     value = _find(parsed, fragment)
     if value is None:
         return None
@@ -1692,27 +1896,10 @@ def _parse_lighting_info(reply: list[int]) -> LightingInfo | None:
     accessories: dict[str, list[int]] = {}
     led_counts: dict[str, int] = {}
     for name, ch_index in channel_indices.items():
-        ids: list[int] = []
-        total = 0
         base = _LIGHTING_INFO_ACCESSORY_OFFSET + ch_index * _HUE2_MAX_ACCESSORIES_IN_CHANNEL
-        for slot in range(_HUE2_MAX_ACCESSORIES_IN_CHANNEL):
-            idx = base + slot
-            if idx >= len(reply):
-                break
-            acc_id = int(reply[idx])
-            if acc_id == 0:
-                continue
-            ids.append(acc_id)
-            count = _ACCESSORY_LED_COUNTS.get(acc_id)
-            if count is None:
-                logger.warning(
-                    "Unknown lighting accessory id 0x%02X on channel %r; assuming %d LEDs",
-                    acc_id,
-                    name,
-                    _FALLBACK_ACCESSORY_LEDS,
-                )
-                count = _FALLBACK_ACCESSORY_LEDS
-            total += count
+        slots = reply[base : base + _HUE2_MAX_ACCESSORIES_IN_CHANNEL]
+        ids = [int(acc_id) for acc_id in slots if int(acc_id) != 0]
+        total = _accessory_leds(ids, name)
         accessories[name] = ids
         # Fall back to the conservative default when a channel reports nothing
         # (e.g. a short reply that didn't include this channel's slots).
@@ -1731,3 +1918,159 @@ def _parse_lighting_info(reply: list[int]) -> LightingInfo | None:
         accessories=accessories,
         led_counts=led_counts,
     )
+
+
+def _accessory_leds(ids: list[int], channel: str) -> int:
+    """Total LED count of the accessory ``ids`` on ``channel`` (unknown ids logged)."""
+    total = 0
+    for acc_id in ids:
+        count = _ACCESSORY_LED_COUNTS.get(acc_id)
+        if count is None:
+            logger.warning(
+                "Unknown lighting accessory id 0x%02X on channel %r; assuming %d LEDs",
+                acc_id,
+                channel,
+                _FALLBACK_ACCESSORY_LEDS,
+            )
+            count = _FALLBACK_ACCESSORY_LEDS
+        total += count
+    return total
+
+
+def _direct_frame_reports(mask: int, color_bytes: list[int], apply_variant: int) -> list[list[int]]:
+    """The HUE2 Direct reports for one channel frame (PROTOCOL.md §4).
+
+    ``0x22 0x10`` carries LEDs 0-19, ``0x22 0x11`` LEDs 20-39 (only when there
+    are more than 20: Quirk A), then the ``0x22 0xA0`` apply packet.
+    """
+    reports = [[0x22, 0x10, mask, 0x00, *color_bytes[:_COLOR_BYTES_PER_PACKET]]]
+    if len(color_bytes) > _COLOR_BYTES_PER_PACKET:
+        reports.append([0x22, 0x11, mask, 0x00, *color_bytes[_COLOR_BYTES_PER_PACKET:]])
+    apply_packet = list(_APPLY_VARIANTS[apply_variant])
+    apply_packet[_APPLY_MASK_OFFSET] = mask
+    reports.append(apply_packet)
+    return reports
+
+
+def _rgb_controller_reports(
+    channels: list[tuple[int, int]], color_bytes: list[int]
+) -> list[list[int]]:
+    """Split one ``fans`` frame across the 2023 RGB Controller's channels.
+
+    The frame is laid out channel after channel (``(mask, LED count)`` in
+    order), so effects run across all fans as they do on one chain.  Each
+    channel gets a 40-LED frame with the unused LEDs dark, exactly as
+    liquidctl's ``Nzxt2023RgbController`` sends it.
+    """
+    frame_bytes = _RGB_CONTROLLER_FRAME_LEDS * _BYTES_PER_LED
+    reports: list[list[int]] = []
+    start = 0
+    for mask, led_count in channels:
+        end = start + led_count * _BYTES_PER_LED
+        chunk = color_bytes[start:end]
+        chunk += [0x00] * (frame_bytes - len(chunk))
+        reports += _direct_frame_reports(mask, chunk, _RGB_CONTROLLER_APPLY_VARIANT)
+        start = end
+    return reports
+
+
+#: Magic prefix of the driver's static bulk-transfer header (``_send_data``).
+_BULK_HEADER_MAGIC = (
+    0x12,
+    0xFA,
+    0x01,
+    0xE8,
+    0xAB,
+    0xCD,
+    0xEF,
+    0x98,
+    0x76,
+    0x54,
+    0x32,
+    0x10,
+)
+
+
+def _prepare_ring_frame(dev: _LcdBucketDriver, image_path: str) -> _RingFrame | None:
+    """Encode ``image_path`` for the panel and frame it as the driver does.
+
+    Replicates the driver's static bulk-transfer framing (``set_screen("static")``
+    -> ``_send_data`` with bulkInfo ``[0x02, 0, 0, 0]`` + len32).  Returns
+    ``None`` (logged) when the image cannot be prepared.
+    """
+    try:
+        data = dev._prepare_static_file(str(image_path), getattr(dev, "orientation", 0))
+    except _RECOVERABLE_SCREEN_ERRORS as exc:
+        logger.warning("sensor frame: image prepare failed (%s)", exc)
+        return None
+    except Exception:
+        logger.exception("sensor frame: image prepare crashed")
+        return None
+    header = [
+        *_BULK_HEADER_MAGIC,
+        0x02,
+        0x0,
+        0x0,
+        0x0,
+        *len(data).to_bytes(4, "little"),
+    ]
+    return _RingFrame(data, header, math.ceil((len(header) + len(data)) / 1024))
+
+
+def _enumerate_liquidctl() -> tuple[list[object], type] | None:
+    """Every device liquidctl recognises, plus its ``KrakenZ3`` driver class.
+
+    liquidctl is imported here, at connect time, rather than with this module:
+    it pulls in pyusb, hidapi and Pillow, and a broken copy of any of them must
+    leave the app running (showing "Disconnected") instead of failing to start.
+    Returns ``None`` (logged) when liquidctl cannot be imported or enumerated.
+    """
+    try:
+        liquidctl = importlib.import_module("liquidctl")
+        kraken3 = importlib.import_module("liquidctl.driver.kraken3")
+    except Exception:
+        logger.exception("liquidctl is not importable; cannot connect")
+        return None
+    try:
+        candidates = list(liquidctl.find_liquidctl_devices())
+    except Exception:
+        logger.exception("find_liquidctl_devices() failed")
+        return None
+    return candidates, kraken3.KrakenZ3
+
+
+def _find_kraken(candidates: list[object], kraken_cls: type) -> _KrakenDriver | None:
+    """The first NZXT ``KrakenZ3``-class cooler among liquidctl's devices, if any."""
+    for dev in candidates:
+        if isinstance(dev, kraken_cls) and getattr(dev, "vendor_id", None) == _NZXT_VENDOR_ID:
+            return cast("_KrakenDriver", dev)
+    return None
+
+
+def _find_rgb_controller(candidates: list[object]) -> _RgbDriver | None:
+    """The first NZXT 2023 RGB Controller among liquidctl's devices, if any."""
+    for dev in candidates:
+        if (
+            isinstance(dev, _RgbDriver)
+            and type(dev).__name__ == _RGB_CONTROLLER_DRIVER
+            and getattr(dev, "vendor_id", None) == _NZXT_VENDOR_ID
+        ):
+            return dev
+    return None
+
+
+def _rgb_controller_channels(init_rows: object) -> list[tuple[int, list[int]]]:
+    """``(wire mask, accessory ids)`` per channel with LEDs, from ``initialize()``.
+
+    liquidctl reports each accessory as ``("LED <n>", Hue2Accessory, "")``;
+    channel ``n`` (from 1) has wire mask ``1 << (n - 1)``.
+    """
+    ids_by_mask: dict[int, list[int]] = {}
+    for label, value in _parse_tuples(init_rows):
+        prefix, _, number = label.partition(" ")
+        if prefix != "led" or not number.isdigit() or int(number) < 1:
+            continue
+        acc_id = getattr(value, "value", value)
+        if isinstance(acc_id, int) and acc_id > 0:
+            ids_by_mask.setdefault(1 << (int(number) - 1), []).append(acc_id)
+    return sorted(ids_by_mask.items())
