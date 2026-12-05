@@ -4,16 +4,19 @@
 #
 # Layout produced inside the package:
 #   /usr/lib/openkraken/openkraken/        the Python package, copied from source
-#   /usr/lib/openkraken/vendor/            liquidctl>=1.15 + deps (pip --target)
+#   /usr/lib/openkraken/vendor/            liquidctl>=1.15 only (pip --target --no-deps)
 #   /usr/bin/openkraken                    launcher (adds both dirs to sys.path)
 #   /usr/share/applications/openkraken.desktop
 #   /usr/share/icons/hicolor/scalable/apps/openkraken.svg
 #   /usr/lib/udev/rules.d/70-openkraken.rules
 #   /usr/share/doc/openkraken/{README.md,PROTOCOL.md,copyright}
 #
-# PyQt6 and Pillow are NOT vendored: they come from the distribution
-# (Depends: python3-pyqt6, python3-pil). Only liquidctl (which a Debian/Ubuntu
-# stable release may lack at >=1.15 with Kraken 2024 support) is bundled.
+# Only liquidctl (which a Debian/Ubuntu stable release may lack at >=1.15 with
+# Kraken 2024 support) is bundled, and it is pure Python. Everything else,
+# including liquidctl's own dependencies, comes from the distribution (see
+# DEB_DEPENDS): compiled modules such as Pillow and hidapi are built for one
+# Python version, and a copy built for the CI's Python fails to import on a
+# system with a newer one.
 #
 set -euo pipefail
 
@@ -24,6 +27,8 @@ PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd)"
 PKG_NAME="openkraken"
 ARCH="amd64"
 LIQUIDCTL_SPEC="liquidctl>=1.15"
+# liquidctl's runtime dependencies, from the distribution so they match its Python.
+DEB_DEPENDS="python3 (>= 3.10), python3-pyqt6, python3-pil, python3-hid, python3-usb, python3-smbus, python3-docopt, python3-colorlog, python3-crcmod, fonts-dejavu-core"
 
 DIST_DIR="$SCRIPT_DIR/dist"
 BUILD_ROOT="$SCRIPT_DIR/build"
@@ -31,18 +36,21 @@ BUILD_ROOT="$SCRIPT_DIR/build"
 # --- pretty progress --------------------------------------------------------
 step() { printf '\n\033[1;35m==>\033[0m \033[1m%s\033[0m\n' "$*"; }
 info() { printf '    %s\n' "$*"; }
-die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+die() {
+  printf '\033[1;31merror:\033[0m %s\n' "$*" >&2
+  exit 1
+}
 
 # --- sanity checks ----------------------------------------------------------
 command -v dpkg-deb >/dev/null 2>&1 || die "dpkg-deb not found (install the 'dpkg' package)"
-command -v python3  >/dev/null 2>&1 || die "python3 not found"
+command -v python3 >/dev/null 2>&1 || die "python3 not found"
 [[ -f "$PROJECT_ROOT/pyproject.toml" ]] || die "pyproject.toml not found at $PROJECT_ROOT"
-[[ -d "$PROJECT_ROOT/openkraken"     ]] || die "openkraken/ package not found at $PROJECT_ROOT"
+[[ -d "$PROJECT_ROOT/openkraken" ]] || die "openkraken/ package not found at $PROJECT_ROOT"
 
 # --- read metadata from pyproject.toml --------------------------------------
 # Parse with Python's stdlib tomllib (3.11+) and fall back to a regex for 3.10.
 read_meta() {
-    python3 - "$PROJECT_ROOT/pyproject.toml" <<'PY'
+  python3 - "$PROJECT_ROOT/pyproject.toml" <<'PY'
 import re, sys
 path = sys.argv[1]
 data = None
@@ -67,14 +75,15 @@ print(description)
 PY
 }
 
-mapfile -t _META < <(read_meta)
+META_RAW="$(read_meta)"
+mapfile -t _META <<<"$META_RAW"
 VERSION="${_META[0]:-}"
 DESCRIPTION_SHORT="${_META[1]:-}"
 [[ -n "$VERSION" ]] || die "could not read version from pyproject.toml"
 
 # Tagline (first emphasised line of the README) used as the long description.
 README_TAGLINE="$(
-    python3 - "$PROJECT_ROOT/README.md" <<'PY'
+  python3 - "$PROJECT_ROOT/README.md" <<'PY'
 import sys
 line = ""
 for raw in open(sys.argv[1], encoding="utf-8"):
@@ -95,7 +104,7 @@ info "output       : $DEB_FILE"
 
 # --- clean staging ----------------------------------------------------------
 step "Preparing staging tree"
-rm -rf "$BUILD_ROOT"
+rm -rf "${BUILD_ROOT:?}"
 PKGROOT="$BUILD_ROOT/pkgroot"
 mkdir -p "$DIST_DIR"
 mkdir -p "$PKGROOT/DEBIAN"
@@ -113,24 +122,32 @@ cp -a "$PROJECT_ROOT/openkraken" "$PKGROOT/usr/lib/openkraken/openkraken"
 # Drop caches / compiled artefacts so the package is reproducible and lean.
 find "$PKGROOT/usr/lib/openkraken/openkraken" -type d -name '__pycache__' -prune -exec rm -rf {} +
 find "$PKGROOT/usr/lib/openkraken/openkraken" -type f -name '*.py[co]' -delete
-info "copied $(find "$PKGROOT/usr/lib/openkraken/openkraken" -name '*.py' | wc -l) python files"
+PY_DOTS="$(find "$PKGROOT/usr/lib/openkraken/openkraken" -name '*.py' -printf '.')"
+info "copied ${#PY_DOTS} python files"
 
 # --- vendor liquidctl + deps (network pip) ----------------------------------
-step "Vendoring $LIQUIDCTL_SPEC and its dependencies (pip --target)"
+step "Vendoring $LIQUIDCTL_SPEC (pip --target, no dependencies)"
 VENDOR_DIR="$PKGROOT/usr/lib/openkraken/vendor"
 mkdir -p "$VENDOR_DIR"
-# --no-compile keeps the tree free of .pyc; we never vendor PyQt6/Pillow (system).
+# --no-deps: its dependencies come from DEB_DEPENDS. --no-compile keeps the
+# tree free of .pyc.
 python3 -m pip install \
-    --target "$VENDOR_DIR" \
-    --no-compile \
-    --upgrade \
-    "$LIQUIDCTL_SPEC"
+  --target "$VENDOR_DIR" \
+  --no-compile \
+  --no-deps \
+  --upgrade \
+  "$LIQUIDCTL_SPEC"
+# A compiled module here is tied to the build machine's Python and would shadow
+# the distribution's copy on the user's machine: refuse to ship one.
+COMPILED="$(find "$VENDOR_DIR" -name '*.so*' -print)"
+[[ -z "$COMPILED" ]] || die "compiled modules in vendor/ (they break on other Python versions):
+$COMPILED"
 # Probe the vendored version BEFORE the cache sweep. Use -B / DONTWRITEBYTECODE
 # so this import never re-creates the __pycache__ dirs we are about to delete.
 VENDORED_LIQUIDCTL_VER="$(
-    PYTHONPATH="$VENDOR_DIR" PYTHONDONTWRITEBYTECODE=1 python3 -B -c \
-        'import liquidctl; print(getattr(liquidctl, "__version__", "unknown"))' 2>/dev/null \
-        || echo unknown
+  PYTHONPATH="$VENDOR_DIR" PYTHONDONTWRITEBYTECODE=1 python3 -B -c \
+    'import liquidctl; print(getattr(liquidctl, "__version__", "unknown"))' 2>/dev/null \
+    || echo unknown
 )"
 info "vendored liquidctl version: $VENDORED_LIQUIDCTL_VER"
 # Tidy: strip byte-compiled caches so the tree is lean and reproducible.
@@ -186,7 +203,7 @@ chmod 644 "$PKGROOT/usr/share/applications/openkraken.desktop"
 
 # --- icon -------------------------------------------------------------------
 cp -a "$PROJECT_ROOT/openkraken/resources/openkraken.svg" \
-      "$PKGROOT/usr/share/icons/hicolor/scalable/apps/openkraken.svg"
+  "$PKGROOT/usr/share/icons/hicolor/scalable/apps/openkraken.svg"
 chmod 644 "$PKGROOT/usr/share/icons/hicolor/scalable/apps/openkraken.svg"
 
 # --- udev rule --------------------------------------------------------------
@@ -209,10 +226,10 @@ UDEV
 chmod 644 "$PKGROOT/usr/lib/udev/rules.d/70-openkraken.rules"
 
 # --- docs -------------------------------------------------------------------
-cp -a "$PROJECT_ROOT/README.md"   "$PKGROOT/usr/share/doc/$PKG_NAME/README.md"
+cp -a "$PROJECT_ROOT/README.md" "$PKGROOT/usr/share/doc/$PKG_NAME/README.md"
 cp -a "$PROJECT_ROOT/PROTOCOL.md" "$PKGROOT/usr/share/doc/$PKG_NAME/PROTOCOL.md"
 chmod 644 "$PKGROOT/usr/share/doc/$PKG_NAME/README.md" \
-          "$PKGROOT/usr/share/doc/$PKG_NAME/PROTOCOL.md"
+  "$PKGROOT/usr/share/doc/$PKG_NAME/PROTOCOL.md"
 
 # Machine-readable copyright (DEP-5 style).
 cat >"$PKGROOT/usr/share/doc/$PKG_NAME/copyright" <<'COPYRIGHT'
@@ -227,9 +244,8 @@ License: MIT
 Files: usr/lib/openkraken/vendor/*
 Copyright: liquidctl contributors
 License: GPL-3.0+
-Comment: Bundled copy of liquidctl (https://github.com/liquidctl/liquidctl)
- and its dependencies, installed unmodified via pip. See each package's own
- *.dist-info/ for the authoritative license of that component.
+Comment: Bundled copy of liquidctl (https://github.com/liquidctl/liquidctl),
+ installed unmodified via pip. Its dependencies come from the distribution.
 
 License: MIT
  Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -267,7 +283,7 @@ Version: $VERSION
 Architecture: $ARCH
 Maintainer: OpenKraken contributors <noreply@github.com>
 Installed-Size: $INSTALLED_SIZE_KB
-Depends: python3 (>= 3.10), python3-pyqt6, python3-pil, fonts-dejavu-core
+Depends: $DEB_DEPENDS
 Section: utils
 Priority: optional
 Homepage: https://github.com/davidboulay/OpenKraken
@@ -281,7 +297,8 @@ Description: $README_TAGLINE
  .
  A recent build of liquidctl (>= 1.15, with Kraken 2024 support) is bundled,
  so the package works even on distributions whose liquidctl is too old.
- PyQt6 and Pillow are taken from the distribution.
+ PyQt6, Pillow and liquidctl's other dependencies are taken from the
+ distribution.
 CONTROL
 
 # --- maintainer scripts -----------------------------------------------------
@@ -329,12 +346,13 @@ step "Building the .deb with dpkg-deb"
 # Root-owned files inside the archive: use fakeroot when available so ownership
 # is root:root regardless of who runs the build.
 if command -v fakeroot >/dev/null 2>&1; then
-    fakeroot dpkg-deb --root-owner-group --build "$PKGROOT" "$DEB_FILE"
+  fakeroot dpkg-deb --root-owner-group --build "$PKGROOT" "$DEB_FILE"
 else
-    dpkg-deb --root-owner-group --build "$PKGROOT" "$DEB_FILE"
+  dpkg-deb --root-owner-group --build "$PKGROOT" "$DEB_FILE"
 fi
 
 step "Done"
 info "built: $DEB_FILE"
-info "size : $(du -h "$DEB_FILE" | cut -f1)"
+DEB_SIZE="$(du -h "$DEB_FILE")"
+info "size : ${DEB_SIZE%%[[:space:]]*}"
 printf '%s\n' "$DEB_FILE"
