@@ -1,0 +1,54 @@
+Package: openkraken
+Version: 0.5.2
+Architecture: amd64
+Maintainer: OpenKraken contributors <noreply@github.com>
+Installed-Size: 1324
+Depends: python3 (>= 3.10), python3-pyqt6, python3-pil, python3-hid, python3-usb, python3-smbus, python3-docopt, python3-colorlog, python3-crcmod, fonts-dejavu-core
+Filename: ./openkraken_0.5.2_amd64.deb
+Size: 233616
+MD5sum: 986c22bd4686d56b035c5b64fcede2db
+SHA1: 3ff39607f45ce49193abb53067a516bc335d4392
+SHA256: 27b6329cad7b18ef66a25c4236719f114d18b8eb1197bf1bfad680cd225daa7c
+Section: utils
+Priority: optional
+Homepage: https://github.com/davidboulay/OpenKraken
+Description: Does it control the RGB lighting?
+ A Linux clone of NZXT CAM for the NZXT Kraken 2024 Elite RGB (PyQt6 + liquidctl).
+ .
+ OpenKraken is a native PyQt6 desktop app. It monitors CPU/GPU/liquid
+ temperatures and pump/fan RPM, edits pump and fan curves (which run in the
+ cooler's own firmware for liquid-temp curves), drives the round 640x640 LCD
+ with live sensor screens, images and GIFs, and controls the RGB lighting.
+ .
+ A recent build of liquidctl (>= 1.15, with Kraken 2024 support) is bundled,
+ so the package works even on distributions whose liquidctl is too old.
+ PyQt6, Pillow and liquidctl's other dependencies are taken from the
+ distribution.
+
+Package: openkraken
+Version: 0.5.3
+Architecture: amd64
+Maintainer: OpenKraken contributors <noreply@github.com>
+Installed-Size: 1328
+Depends: python3 (>= 3.10), python3-pyqt6, python3-pil, python3-hid, python3-usb, python3-smbus, python3-docopt, python3-colorlog, python3-crcmod, fonts-dejavu-core
+Filename: ./openkraken_0.5.3_amd64.deb
+Size: 234006
+MD5sum: c0be811b82b1eed99df6e8878fc65851
+SHA1: f207fc87075d285a48eefd0dbd1d2edd84dfa317
+SHA256: ee8388b6a55f3ee6a71f0ec23f930852cfa83cf3552a82c71cf6794f9416fc08
+Section: utils
+Priority: optional
+Homepage: https://github.com/gianghn/OpenKraken
+Description: Does it control the RGB lighting?
+ A Linux clone of NZXT CAM for the NZXT Kraken 2024 Elite RGB (PyQt6 + liquidctl).
+ .
+ OpenKraken is a native PyQt6 desktop app. It monitors CPU/GPU/liquid
+ temperatures and pump/fan RPM, edits pump and fan curves (which run in the
+ cooler's own firmware for liquid-temp curves), drives the round 640x640 LCD
+ with live sensor screens, images and GIFs, and controls the RGB lighting.
+ .
+ A recent build of liquidctl (>= 1.15, with Kraken 2024 support) is bundled,
+ so the package works even on distributions whose liquidctl is too old.
+ PyQt6, Pillow and liquidctl's other dependencies are taken from the
+ distribution.
+

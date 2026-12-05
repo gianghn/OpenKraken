@@ -1,0 +1,23 @@
+Architectures: amd64
+Codename: stable
+Components: main
+Date: Sat, 05 Dec 2026 17:57:52 +0000
+Label: OpenKraken
+Origin: OpenKraken
+Suite: stable
+MD5Sum:
+ 327b3e475cbb902cfc8d35460464f2f4             2526 Packages
+ a53e90e2c8c6bed83ed290282b908ad0              938 Packages.gz
+ f7502c695431930dd4493e303bb33003              144 Release
+SHA1:
+ e8fd7f839524ccf7e5e0a82c6cf1725f2d9c1f26             2526 Packages
+ 6ea1af2e5cf6907553d410588b2f74b10fcb240a              938 Packages.gz
+ beeeccdfdcc21dba37fd21fe58e648d558226f70              144 Release
+SHA256:
+ 5b23c4fe8c7606d2bfb2118e3567f3031c8afd3a63e057d5b0fdac0f936e0b71             2526 Packages
+ cc33ef783aa9b4329736b733c842edea5d93e8ecb3f517037721c56c8a404f18              938 Packages.gz
+ 91bf73e9e3213f2cfb718332f569ad3ab64ac34b2d4cf4578afa795dcbee452d              144 Release
+SHA512:
+ 7c88834219d205f9d143c83e25c356c15d52ec59a738f961a7e77b7e0960c84557818f79fbe7c36ae34deea1f0bbc72e0fbeef1c7b98c80feca2659c8ca443f3             2526 Packages
+ 0de1a8c5e43c7983306a69987932c7a7281085ef49177d563a4df3d546d8a6755c10380c67f5ee0aa3732b0e25f77c5c18413212d43da7efa5492d9a4e786c80              938 Packages.gz
+ 30b3a7dd3af0ba1a1378edd5bea18b83687fce927af1a89ad1ceb5624e8c9f099d8d1847273788eb322aad2544db74f6cd44dd39f028a61693517ca3eebb165b              144 Release
