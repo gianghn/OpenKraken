@@ -874,8 +874,15 @@ class KrakenDevice:
         """
         self._lcd_stream_needs_reinit = True
 
-    def set_lcd_liquid_mode(self) -> bool:
-        """Switch the LCD to the firmware liquid-temperature screen."""
+    def set_lcd_liquid_mode(self, backdrop_path: str | None = None) -> bool:
+        """Switch the LCD to the firmware liquid-temperature screen.
+
+        The firmware draws the number over the last image shown, so
+        *backdrop_path* (see :mod:`lcd_backdrop`) is shown first when given.
+        A failed backdrop upload still switches, as before.
+        """
+        if backdrop_path is not None:
+            self._set_screen("static", backdrop_path)
         ok = self._set_screen("liquid", None)
         # The panel is now in firmware-liquid display mode (and its bucket memory
         # was reset); a later switch back to sensor streaming must re-establish

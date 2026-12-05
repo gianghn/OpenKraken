@@ -48,15 +48,22 @@ re-summarises any saved run. Results and raw data: `docs/COOLING_TUNING.md`,
    equivalent. Choose: a clean-room implementation, dropping those features for
    the public `set_screen`, or asking liquidctl upstream for a public API.
 3. **Security review items not yet fixed**: udev rule makes the hwmon pwm files
-   world-writable (`chmod a+w`); the self-updater installs the downloaded .deb
-   without a signature check (and from `/tmp`); `setup.sh` installs liquidctl
-   from git main.
+   world-writable (`chmod a+w`); `setup.sh` installs liquidctl from git main.
+   (The unsigned self-update was fixed in v0.5.3.)
 4. **Lights after a reboot**: the coolers do not store lighting, and spectrum is
    animated by the app, so OpenKraken must autostart (README, "Autostart on
    login"). Lights show the firmware default until login.
-5. **Fork vs upstream updates**: the in-app update check and the APT source in
-   `/etc/apt/sources.list.d/openkraken.list` both still point at
-   `davidboulay/OpenKraken`. A newer upstream release would replace this fork on
-   `apt upgrade`; `sudo apt-mark hold openkraken` prevents that.
-6. The NVIDIA GPU dropped off the bus once (Xid 79, 2026-12-05 21:48); OpenKraken
+5. The NVIDIA GPU dropped off the bus once (Xid 79, 2026-12-05 21:48); OpenKraken
    was idle at the time. Watch for it again.
+6. **USB contention can wedge the cooler.** Two processes talking to the Kraken at
+   once (the app plus a test script) made it drop off USB; it needed a full power
+   off. Quit OpenKraken before running anything else against the cooler.
+
+## v0.5.3: fork updates and the liquid screen
+
+| Area | Change | Where |
+|---|---|---|
+| Liquid screen | The firmware's liquid mode draws only the number, in a black box, over the last image shown, so old CPU/GPU frames showed around it. The app now shows a black backdrop with a ring (LCD ring colour), "LIQUID" and "°C" first. | `openkraken/backend/lcd_backdrop.py`, `device.set_lcd_liquid_mode`, `tests/test_liquid_backdrop.py` |
+| Updates follow the fork | The update check uses `gianghn/OpenKraken`. A .deb install upgrades through `/usr/lib/openkraken/apt-update` (pkexec), which runs apt against the signed repo only, so the signature and pins are checked; the unsigned download-and-install path is gone. Arch installs are report-only. No process gets variable arguments any more. | `openkraken/backend/updater.py`, `packaging/apt-update.sh`, `tests/test_updater.py` |
+| APT repo | Our own signed repo at `https://gianghn.github.io/OpenKraken` (gh-pages), key fingerprint `E78A 089A 6C87 183F 9B5E 77FD ABF1 1F09 48E1 C943`. Secret key in `~/.config/openkraken-apt/gnupg`, backup in `~/.local/bin/.openkraken-bak/apt-signing/`. `packaging/release.sh` publishes to it. | `packaging/release.sh`, `packaging/apt/build-repo.sh`, README |
+| Machine setup | setup-linux-dev-box installs from our repo and pins `davidboulay.github.io` to -1 (`/etc/apt/preferences.d/openkraken`). | `setup-linux-dev-box/tasks/openkraken.yml` |

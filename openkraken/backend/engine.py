@@ -29,16 +29,22 @@ import logging
 import queue
 import threading
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Callable, Deque
+from pathlib import Path
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from openkraken.backend import curves
-from openkraken.backend import lcd_render
-from openkraken.backend import lighting_fx
+from openkraken.backend import curves, lcd_backdrop, lcd_render, lighting_fx
 from openkraken.backend.device import DeviceStatus, KrakenDevice
-from openkraken.config import AppConfig, ChannelConfig, LcdConfig, LightingChannelConfig, LightingConfig
+from openkraken.backend.sensors import SystemSensors, SystemSnapshot
+from openkraken.config import (
+    AppConfig,
+    ChannelConfig,
+    LcdConfig,
+    LightingChannelConfig,
+    LightingConfig,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -134,6 +140,11 @@ class _LightingState:
     last_write: float = 0.0
 
 
+def _rgb(color: Sequence[int]) -> tuple[int, int, int]:
+    """Copy an RGB colour (a config tuple, or a list from JSON) as a fresh tuple."""
+    return (int(color[0]), int(color[1]), int(color[2]))
+
+
 def _copy_lighting_channel(cfg: LightingChannelConfig) -> LightingChannelConfig:
     """Deep-copy a :class:`LightingChannelConfig` (colours copied as fresh tuples).
 
@@ -142,7 +153,7 @@ def _copy_lighting_channel(cfg: LightingChannelConfig) -> LightingChannelConfig:
     """
     return LightingChannelConfig(
         mode=cfg.mode,
-        colors=[tuple(c) for c in cfg.colors],
+        colors=[_rgb(c) for c in cfg.colors],
         brightness=cfg.brightness,
         speed=cfg.speed,
     )
@@ -175,7 +186,7 @@ class HistoryBuffers:
     :meth:`series` while the engine thread calls :meth:`append`.
     """
 
-    METRICS = [
+    METRICS = (
         "liquid_temp",
         "cpu_temp",
         "gpu_temp",
@@ -185,14 +196,14 @@ class HistoryBuffers:
         "fan_duty",
         "cpu_load",
         "gpu_load",
-    ]
+    )
 
     def __init__(self, seconds: int, interval: float) -> None:
         self._lock = threading.Lock()
         self._seconds = max(1, int(seconds))
         self._interval = max(0.05, float(interval))
         maxlen = self._compute_maxlen(self._seconds, self._interval)
-        self._buffers: dict[str, Deque[tuple[float, float]]] = {
+        self._buffers: dict[str, collections.deque[tuple[float, float]]] = {
             metric: collections.deque(maxlen=maxlen) for metric in self.METRICS
         }
 
@@ -257,18 +268,16 @@ class ControlEngine(QThread):
     """
 
     # ---- signals (emitted from the engine thread; auto-queued to the GUI) ----
-    # (DeviceStatus, SystemSnapshot)
+    # Carries a DeviceStatus and a SystemSnapshot.
     sample_ready = pyqtSignal(object, object)
-    # (connected, description)
+    # Carries the connected flag and a description.
     connection_changed = pyqtSignal(bool, str)
     # (what, detail), e.g. ("cooling", "pump: balanced curve")
     applied = pyqtSignal(str, str)
     # human-readable error message
     error = pyqtSignal(str)
 
-    def __init__(
-        self, device: KrakenDevice, sensors: SystemSensors, config: AppConfig
-    ) -> None:
+    def __init__(self, device: KrakenDevice, sensors: SystemSensors, config: AppConfig) -> None:
         super().__init__()
         self._device = device
         self._sensors = sensors
@@ -276,7 +285,7 @@ class ControlEngine(QThread):
 
         # GUI -> engine request queue; items are zero-argument callables executed on
         # the engine thread during the drain step of each tick.
-        self._requests: "queue.Queue[Callable[[], None]]" = queue.Queue()
+        self._requests: queue.Queue[Callable[[], None]] = queue.Queue()
 
         # Stop signalling: set by stop(), checked in the sleep slices and loop guard.
         self._stop_event = threading.Event()
@@ -392,7 +401,7 @@ class ControlEngine(QThread):
             sensor_style=cfg.sensor_style,
             sensor_interval=cfg.sensor_interval,
             sensor_stream=cfg.sensor_stream,
-            ring_color=tuple(cfg.ring_color),
+            ring_color=_rgb(cfg.ring_color),
         )
         self._requests.put(lambda: self._do_apply_lcd(snapshot))
 
@@ -408,9 +417,7 @@ class ControlEngine(QThread):
     def _do_clear_lcd_media(self) -> None:
         """Engine-thread worker for :meth:`clear_lcd_media`."""
         if self._device.clear_lcd_media():
-            self.applied.emit(
-                "lcd", "stored media cleared (boot screen reset to firmware default)"
-            )
+            self.applied.emit("lcd", "stored media cleared (boot screen reset to firmware default)")
             # _delete_all_buckets leaves the screen in liquid mode; re-apply the
             # configured mode in case the user runs a sensors/static/gif screen.
             # (Engine-thread context, so using the live mirror is safe.)
@@ -455,11 +462,8 @@ class ControlEngine(QThread):
         _LOGGER.info("engine stop requested")
         self._stop_event.set()
         # QThread.wait expects milliseconds.
-        if self.isRunning():
-            if not self.wait(int(_STOP_TIMEOUT * 1000)):
-                _LOGGER.warning(
-                    "engine thread did not stop within %.1f s", _STOP_TIMEOUT
-                )
+        if self.isRunning() and not self.wait(int(_STOP_TIMEOUT * 1000)):
+            _LOGGER.warning("engine thread did not stop within %.1f s", _STOP_TIMEOUT)
 
     # ------------------------------------------------------------------ #
     # The run loop.
@@ -497,7 +501,7 @@ class ControlEngine(QThread):
 
                 # Sleep the remainder of poll_interval in small slices.
                 self._sleep_until(tick_start + self._config.poll_interval)
-        except Exception:  # pragma: no cover - defensive; loop must never crash silently
+        except Exception:  # defensive: the loop must never crash silently
             _LOGGER.exception("control engine crashed")
         finally:
             self._device.disconnect()
@@ -510,7 +514,7 @@ class ControlEngine(QThread):
         """Connect the device and, if configured, apply saved settings on start."""
         self._last_reconnect_attempt = time.monotonic()
         connected = self._device.connect()
-        self._emit_connection(connected)
+        self._emit_connection(connected=connected)
         if connected and self._config.apply_on_start:
             # Defer the LCD apply only when we're starting *during boot* (small
             # system uptime), so the boot HID/USB storm can settle first. A manual
@@ -523,13 +527,12 @@ class ControlEngine(QThread):
         if grace <= 0.0:
             return False
         try:
-            with open("/proc/uptime", encoding="ascii") as fh:
-                uptime = float(fh.read().split()[0])
+            uptime = float(Path("/proc/uptime").read_text(encoding="ascii").split()[0])
         except (OSError, ValueError):
             return False
         return uptime < _LCD_GRACE_BOOT_WINDOW
 
-    def _apply_all_configs(self, defer_lcd: bool = False) -> None:
+    def _apply_all_configs(self, *, defer_lcd: bool = False) -> None:
         """(Re)apply pump, fan and LCD configs from the current AppConfig.
 
         Called on startup (when ``apply_on_start``) and automatically after every
@@ -587,22 +590,20 @@ class ControlEngine(QThread):
         _LOGGER.debug("attempting device reconnection")
         if self._device.connect():
             _LOGGER.info("device reconnected")
-            self._emit_connection(True)
+            self._emit_connection(connected=True)
             # Re-apply everything so the firmware/LCD reflect the desired state.
             self._apply_all_configs()
         else:
             # Still down; ensure GUI knows (first time only, handled by transition).
-            self._emit_connection(False)
+            self._emit_connection(connected=False)
 
-    def _emit_connection(self, connected: bool) -> None:
+    def _emit_connection(self, *, connected: bool) -> None:
         """Emit :data:`connection_changed` only when the state actually changes."""
         if connected == self._last_connected:
             return
         self._last_connected = connected
         description = self._device.description if connected else ""
-        _LOGGER.info(
-            "connection state changed: connected=%s (%s)", connected, description
-        )
+        _LOGGER.info("connection state changed: connected=%s (%s)", connected, description)
         self.connection_changed.emit(connected, description)
 
     # ------------------------------------------------------------------ #
@@ -616,7 +617,7 @@ class ControlEngine(QThread):
         self._last_snap = snap
         # get_status() marks the device disconnected on I/O error; reflect that.
         if not status.connected:
-            self._emit_connection(False)
+            self._emit_connection(connected=False)
         self.history.append(status, snap)
         self.sample_ready.emit(status, snap)
         return status, snap
@@ -624,9 +625,7 @@ class ControlEngine(QThread):
     # ------------------------------------------------------------------ #
     # Loop step 3: software curves.
     # ------------------------------------------------------------------ #
-    def _source_temp(
-        self, source: str, status: DeviceStatus, snap: SystemSnapshot
-    ) -> float | None:
+    def _source_temp(self, source: str, status: DeviceStatus, snap: SystemSnapshot) -> float | None:
         """Return the temperature for a curve ``source`` ("liquid"/"cpu"/"gpu")."""
         if source == "cpu":
             return snap.cpu_temp
@@ -634,9 +633,7 @@ class ControlEngine(QThread):
             return snap.gpu_temp
         return status.liquid_temp
 
-    def _tick_software_curves(
-        self, status: DeviceStatus, snap: SystemSnapshot
-    ) -> None:
+    def _tick_software_curves(self, status: DeviceStatus, snap: SystemSnapshot) -> None:
         """Compute and write software-curve duties for cpu/gpu-source channels.
 
         Firmware-native (liquid-source) curves and fixed mode are not driven here;
@@ -670,11 +667,9 @@ class ControlEngine(QThread):
                 )
             else:
                 _LOGGER.warning("failed to write software curve for %s", channel)
-                self._emit_connection(self._device.is_connected)
+                self._emit_connection(connected=self._device.is_connected)
 
-    def _apply_software_failsafe_missing(
-        self, channel: str, state: _ChannelState
-    ) -> None:
+    def _apply_software_failsafe_missing(self, channel: str, state: _ChannelState) -> None:
         """Apply the missing-sensor failsafe (80%) once, emitting one error signal."""
         if state.failsafe_active:
             return  # already handled; do not spam every tick
@@ -684,9 +679,7 @@ class ControlEngine(QThread):
             channel,
             _FAILSAFE_DUTY,
         )
-        self.error.emit(
-            f"{channel}: source sensor unavailable, applied {_FAILSAFE_DUTY}% failsafe"
-        )
+        self.error.emit(f"{channel}: source sensor unavailable, applied {_FAILSAFE_DUTY}% failsafe")
         if state.smoother is not None:
             # Reset so the smoother does not block the failsafe write.
             state.smoother.reset()
@@ -773,33 +766,39 @@ class ControlEngine(QThread):
         )
         self._device.request_lcd_reinit()
 
+    def _lcd_bulk_blocked(self) -> bool:
+        """True while the LCD bulk interface is latched off; reports it once.
+
+        EBUSY/EACCES (e.g. the "(broken)" 2023 Elite 0x300C): sensor frames cannot
+        reach the panel, but the device is otherwise fine.  Surface it once and stop
+        rendering/pushing -- do NOT disconnect (that caused an infinite reconnect
+        storm, issue #1).
+        """
+        if not getattr(self._device, "lcd_bulk_unavailable", False):
+            self._lcd_bulk_notified = False
+            return False
+        if not self._lcd_bulk_notified:
+            self._lcd_bulk_notified = True
+            _LOGGER.warning(
+                "LCD image uploads unavailable (USB bulk interface busy or "
+                "inaccessible); sensor screen disabled, cooling/lighting "
+                "unaffected. The firmware screen keeps running."
+            )
+            self.error.emit(
+                "LCD unavailable: the cooler's USB bulk interface is busy or "
+                "inaccessible, so image/sensor screens can't be uploaded. "
+                "Cooling and lighting still work."
+            )
+        return True
+
     def _tick_lcd_sensors(self, status: DeviceStatus, snap: SystemSnapshot) -> None:
         """Render and push an LCD sensor frame if in "sensors" mode and due."""
         # Hold off streaming while the boot-time LCD apply is still deferred (the
         # firmware screen shows meanwhile).
         if self._lcd_apply_pending_until is not None:
             return
-        if self._lcd_cfg.mode != "sensors":
+        if self._lcd_cfg.mode != "sensors" or self._lcd_bulk_blocked():
             return
-        # LCD bulk interface latched off (EBUSY/EACCES, e.g. the "(broken)" 2023
-        # Elite 0x300C): sensor frames cannot reach the panel, but the device is
-        # otherwise fine.  Surface it once and stop rendering/pushing -- do NOT
-        # disconnect (that caused an infinite reconnect storm, issue #1).
-        if getattr(self._device, "lcd_bulk_unavailable", False):
-            if not self._lcd_bulk_notified:
-                self._lcd_bulk_notified = True
-                _LOGGER.warning(
-                    "LCD image uploads unavailable (USB bulk interface busy or "
-                    "inaccessible); sensor screen disabled, cooling/lighting "
-                    "unaffected. The firmware screen keeps running."
-                )
-                self.error.emit(
-                    "LCD unavailable: the cooler's USB bulk interface is busy or "
-                    "inaccessible, so image/sensor screens can't be uploaded. "
-                    "Cooling and lighting still work."
-                )
-            return
-        self._lcd_bulk_notified = False
         now = time.monotonic()
         if now - self._last_lcd_push < self._lcd_cfg.sensor_interval:
             return
@@ -817,18 +816,18 @@ class ControlEngine(QThread):
             fan_rpm=status.fan_rpm,
             cpu_vendor=self._sensors.cpu_vendor,
             gpu_vendor=self._sensors.gpu_vendor,
-            ring_color=tuple(self._lcd_cfg.ring_color),
+            ring_color=_rgb(self._lcd_cfg.ring_color),
         )
         try:
             path = lcd_render.render_to_file(self._lcd_cfg.sensor_style, data)
-        except Exception:  # pragma: no cover - rendering must not crash the loop
+        except Exception:  # rendering must not crash the loop
             _LOGGER.exception("failed to render LCD sensor frame")
             return
         # Double-buffered upload: flicker-free streaming (holds the last frame on
         # a failed push) vs the one-shot set_lcd_static used elsewhere.
         if not self._device.set_lcd_sensor_frame(path):
             _LOGGER.debug("LCD sensor frame not pushed (held previous frame)")
-            self._emit_connection(self._device.is_connected)
+            self._emit_connection(connected=self._device.is_connected)
             return
         # The LCD upload disturbs the LED ring; repaint it (no-op if lighting off).
         self._repaint_lighting()
@@ -902,9 +901,7 @@ class ControlEngine(QThread):
         # switch to the firmware liquid screen).
         self._lighting_reassert_until = now + 3.0
 
-    def _write_lighting_frame(
-        self, channel: str, state: _LightingState, now: float
-    ) -> bool:
+    def _write_lighting_frame(self, channel: str, state: _LightingState, now: float) -> bool:
         """Compute and write one frame for ``channel`` from ``state`` at time ``now``.
 
         Returns ``True`` on a successful device write.  Frame computation failures
@@ -920,15 +917,13 @@ class ControlEngine(QThread):
         elapsed = max(0.0, now - state.origin) * _speed_time_warp(state.speed)
         colors = state.colors if state.colors is not None else []
         try:
-            frame = lighting_fx.frame(
-                state.mode, colors, state.brightness, led_count, elapsed
-            )
-        except Exception:  # pragma: no cover - effect math must not crash the loop
+            frame = lighting_fx.frame(state.mode, colors, state.brightness, led_count, elapsed)
+        except Exception:  # effect math must not crash the loop
             _LOGGER.exception("failed to compute lighting frame for %s", channel)
             return False
         if not self._device.write_lighting_frame(channel, frame):
             _LOGGER.warning("failed to write lighting frame for %s", channel)
-            self._emit_connection(self._device.is_connected)
+            self._emit_connection(connected=self._device.is_connected)
             return False
         # Record the time of this successful write so the next streamed frame is
         # spaced a full _LIGHTING_MIN_WRITE_INTERVAL after it.  This covers BOTH
@@ -964,7 +959,7 @@ class ControlEngine(QThread):
                 return
             try:
                 work()
-            except Exception:  # pragma: no cover - a bad request must not crash loop
+            except Exception:  # a bad request must not crash the loop
                 _LOGGER.exception("engine request raised")
 
     # ------------------------------------------------------------------ #
@@ -996,7 +991,7 @@ class ControlEngine(QThread):
             state.smoother = None
             ok = self._device.set_fixed_speed(channel, cfg.fixed_duty)
             detail = f"{channel}: fixed {cfg.fixed_duty}%"
-            self._emit_apply_result("cooling", detail, ok)
+            self._emit_apply_result("cooling", detail, ok=ok)
             return
 
         # Curve mode.
@@ -1009,7 +1004,7 @@ class ControlEngine(QThread):
             state.smoother = None
             ok = self._device.set_speed_profile(channel, points)
             detail = f"{channel}: {cfg.profile} curve (liquid)"
-            self._emit_apply_result("cooling", detail, ok)
+            self._emit_apply_result("cooling", detail, ok=ok)
             return
 
         # Software curve driven from cpu/gpu temperature.
@@ -1034,7 +1029,7 @@ class ControlEngine(QThread):
                         channel, curves.software_failsafe(initial_duty, channel)
                     )
         detail = f"{channel}: {cfg.profile} curve ({cfg.source} software)"
-        self._emit_apply_result("cooling", detail, ok)
+        self._emit_apply_result("cooling", detail, ok=ok)
 
     def _initial_source_temp(self, source: str) -> float | None:
         """Latest known temperature for a curve ``source`` ("cpu"/"gpu"/"liquid").
@@ -1085,7 +1080,7 @@ class ControlEngine(QThread):
             # an orientation change made while the screen is off is not dropped.
             self._set_orientation(cfg.orientation)
             ok_b = self._set_brightness(0)
-            self._emit_apply_result("lcd", "screen off", ok_b)
+            self._emit_apply_result("lcd", "screen off", ok=ok_b)
             return
 
         # Leaving "off" (or simply not in off): ensure brightness reflects config.
@@ -1100,18 +1095,23 @@ class ControlEngine(QThread):
 
         # ---- orientation (applied when changed) ----
         self._set_orientation(cfg.orientation)
+        self._apply_lcd_content(cfg, previous_mode)
 
-        # ---- content mode ----
-        # Uploading LCD content (static/gif, and the liquid-mode bucket switch)
-        # disturbs the LED ring, so repaint lighting afterwards (no-op if off).
+    def _apply_lcd_content(self, cfg: LcdConfig, previous_mode: str) -> None:
+        """Set the LCD content mode (liquid/static/gif/sensors).
+
+        Uploading LCD content (static/gif, and the liquid-mode bucket switch)
+        disturbs the LED ring, so lighting is repainted afterwards (no-op if off).
+        """
         if cfg.mode == "liquid":
-            ok = self._device.set_lcd_liquid_mode()
-            self._emit_apply_result("lcd", "liquid temperature screen", ok)
+            backdrop = lcd_backdrop.render_liquid_backdrop(_rgb(cfg.ring_color))
+            ok = self._device.set_lcd_liquid_mode(backdrop)
+            self._emit_apply_result("lcd", "liquid temperature screen", ok=ok)
             self._repaint_lighting()
         elif cfg.mode == "static":
             if cfg.image_path:
                 ok = self._device.set_lcd_static(cfg.image_path)
-                self._emit_apply_result("lcd", f"static image {cfg.image_path}", ok)
+                self._emit_apply_result("lcd", f"static image {cfg.image_path}", ok=ok)
                 self._repaint_lighting()
             else:
                 _LOGGER.warning("LCD static mode requested without an image path")
@@ -1119,16 +1119,14 @@ class ControlEngine(QThread):
         elif cfg.mode == "gif":
             if cfg.gif_path:
                 ok = self._device.set_lcd_gif(cfg.gif_path)
-                self._emit_apply_result("lcd", f"animated GIF {cfg.gif_path}", ok)
+                self._emit_apply_result("lcd", f"animated GIF {cfg.gif_path}", ok=ok)
                 self._repaint_lighting()
             else:
                 _LOGGER.warning("LCD gif mode requested without a gif path")
                 self.error.emit("LCD: no GIF selected")
         elif cfg.mode == "sensors":
             # Content is pushed by the loop; nothing to do here beyond brightness.
-            self._emit_apply_result(
-                "lcd", f"sensor screen ({cfg.sensor_style})", True
-            )
+            self._emit_apply_result("lcd", f"sensor screen ({cfg.sensor_style})", ok=True)
         else:
             _LOGGER.warning("unknown LCD mode %r (was %r)", cfg.mode, previous_mode)
 
@@ -1154,7 +1152,7 @@ class ControlEngine(QThread):
             _LOGGER.warning("failed to set LCD orientation to %d", degrees)
         return ok
 
-    def _emit_apply_result(self, what: str, detail: str, ok: bool) -> None:
+    def _emit_apply_result(self, what: str, detail: str, *, ok: bool) -> None:
         """Emit :data:`applied` on success or :data:`error` on failure."""
         if ok:
             _LOGGER.info("applied %s: %s", what, detail)
@@ -1163,7 +1161,7 @@ class ControlEngine(QThread):
             _LOGGER.warning("failed to apply %s: %s", what, detail)
             self.error.emit(f"Failed to apply {what}: {detail}")
             # An I/O failure marks the device disconnected; reflect any transition.
-            self._emit_connection(self._device.is_connected)
+            self._emit_connection(connected=self._device.is_connected)
 
     def _do_apply_lighting(self, cfg: LightingConfig) -> None:
         """Apply an RGB lighting config on the engine thread.
@@ -1214,11 +1212,9 @@ class ControlEngine(QThread):
         detail = ", ".join(details)
         if cfg.sync:
             detail = f"sync {self._lighting['ring'].mode} ({detail})"
-        self._emit_apply_result("lighting", detail, all_ok)
+        self._emit_apply_result("lighting", detail, ok=all_ok)
 
-    def _load_lighting_state(
-        self, channel: str, source: LightingChannelConfig, now: float
-    ) -> None:
+    def _load_lighting_state(self, channel: str, source: LightingChannelConfig, now: float) -> None:
         """Refresh ``channel``'s runtime lighting state from ``source``.
 
         Resets the animation origin to ``now`` and arms the next animated write so
@@ -1228,7 +1224,7 @@ class ControlEngine(QThread):
         animated = bool(spec.animated) if spec is not None else False
         state = self._lighting[channel]
         state.mode = source.mode
-        state.colors = [tuple(c) for c in source.colors]
+        state.colors = [_rgb(c) for c in source.colors]
         state.brightness = source.brightness
         state.speed = source.speed
         state.animated = animated
@@ -1259,10 +1255,7 @@ class ControlEngine(QThread):
         old_seconds = self._config.history_seconds
         self._config = config
         # Keep the LCD reference coherent (timing/window only here).
-        if (
-            config.poll_interval != old_interval
-            or config.history_seconds != old_seconds
-        ):
+        if config.poll_interval != old_interval or config.history_seconds != old_seconds:
             self.history.resize(config.history_seconds, config.poll_interval)
             _LOGGER.info(
                 "config updated: poll_interval=%.2fs history=%ds",

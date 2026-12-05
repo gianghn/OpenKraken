@@ -95,21 +95,30 @@ Add the repo once, then install and get updates with `apt` like any system
 package:
 
 ```bash
-curl -fsSL https://davidboulay.github.io/OpenKraken/openkraken.gpg | sudo tee /usr/share/keyrings/openkraken.gpg >/dev/null
-echo "deb [signed-by=/usr/share/keyrings/openkraken.gpg] https://davidboulay.github.io/OpenKraken ./" | sudo tee /etc/apt/sources.list.d/openkraken.list
+curl -fsSL https://gianghn.github.io/OpenKraken/openkraken.gpg | sudo tee /usr/share/keyrings/openkraken.gpg >/dev/null
+echo "deb [signed-by=/usr/share/keyrings/openkraken.gpg] https://gianghn.github.io/OpenKraken ./" | sudo tee /etc/apt/sources.list.d/openkraken.list
 sudo apt update && sudo apt install openkraken
 ```
 
-New versions then arrive with `sudo apt upgrade`. The repo is GPG-signed and
-served over GitHub Pages. The `.deb` installs the udev rule for you — plug the
+New versions then arrive with `sudo apt upgrade`, or from **Settings → Check
+for updates** in the app (it runs the same apt upgrade). The repo is GPG-signed
+(key fingerprint `E78A 089A 6C87 183F 9B5E 77FD ABF1 1F09 48E1 C943`) and served
+over GitHub Pages. This is the gianghn fork; to never take upstream
+(davidboulay.github.io) packages, also add `/etc/apt/preferences.d/openkraken`:
+
+```
+Package: openkraken
+Pin: origin davidboulay.github.io
+Pin-Priority: -1
+``` The `.deb` installs the udev rule for you — plug the
 cooler (or re-plug it) and launch **OpenKraken** from your app list.
 
 ### Or grab the `.deb` directly
 
-From the **[Releases page](https://github.com/davidboulay/OpenKraken/releases/latest)**:
+From the **[Releases page](https://github.com/gianghn/OpenKraken/releases/latest)**:
 
 ```bash
-gh release download --repo davidboulay/OpenKraken --pattern '*.deb'
+gh release download --repo gianghn/OpenKraken --pattern '*.deb'
 sudo apt install ./openkraken_*.deb
 ```
 
