@@ -24,19 +24,20 @@ profiles.
 
 from __future__ import annotations
 
+import itertools
 import logging
 
 __all__ = [
-    "PROFILES",
-    "DUTY_MIN",
-    "DUTY_MAX",
-    "TEMP_MIN",
-    "TEMP_MAX",
     "CRITICAL_TEMP",
-    "interpolate",
-    "validate_points",
-    "software_failsafe",
+    "DUTY_MAX",
+    "DUTY_MIN",
+    "PROFILES",
+    "TEMP_MAX",
+    "TEMP_MIN",
     "DutySmoother",
+    "interpolate",
+    "software_failsafe",
+    "validate_points",
 ]
 
 _LOGGER = logging.getLogger(__name__)
@@ -45,20 +46,23 @@ _LOGGER = logging.getLogger(__name__)
 # (the firmware clamp); fan may go down to 0 %.  Each preset reaches 100 % well
 # before the firmware CRITICAL_TEMPERATURE (59 C) so the loop is always
 # protected even if the app stops touching the device.
-# Calibrated against the real loop: this machine idles around 40 C liquid at
-# the stock ~40 % duty, and liquid only approaches 50 C under sustained load.
+# Tuned for a warm room (liquid idles around 31 C) from load tests; see
+# docs/COOLING_TUNING.md.  Each fan curve stays flat and quiet up to ~33 C and
+# does its work between there and 45 C.  The pump holds a steady, fairly high
+# speed: at 250 W bursts the CPU runs ~60 C above the liquid, and pump flow is
+# what narrows that gap, while the fans only lower the liquid temperature.
 PROFILES: dict[str, dict[str, list[tuple[float, int]]]] = {
     "silent": {
-        "pump": [(20, 40), (34, 50), (40, 60), (46, 85), (50, 100)],
-        "fan": [(20, 20), (34, 30), (40, 45), (46, 70), (50, 100)],
+        "pump": [(20, 70), (40, 70), (46, 100)],
+        "fan": [(20, 25), (34, 25), (39, 45), (43, 70), (47, 100)],
     },
     "balanced": {
-        "pump": [(20, 50), (33, 60), (40, 75), (46, 90), (50, 100)],
-        "fan": [(20, 30), (33, 40), (40, 60), (45, 80), (50, 100)],
+        "pump": [(20, 80), (36, 80), (42, 100)],
+        "fan": [(20, 25), (33, 25), (38, 50), (42, 80), (45, 100)],
     },
     "performance": {
-        "pump": [(20, 70), (30, 80), (38, 95), (42, 100)],
-        "fan": [(20, 50), (30, 65), (38, 85), (44, 100)],
+        "pump": [(20, 100), (40, 100)],
+        "fan": [(20, 40), (32, 50), (36, 70), (40, 100)],
     },
 }
 
@@ -68,6 +72,8 @@ DUTY_MAX: int = 100
 TEMP_MIN: int = 0
 TEMP_MAX: int = 99
 CRITICAL_TEMP: int = 59
+#: A curve needs two points to define a slope.
+_MIN_CURVE_POINTS: int = 2
 
 
 def interpolate(points: list[tuple[float, int]], x: float) -> float:
@@ -93,7 +99,7 @@ def interpolate(points: list[tuple[float, int]], x: float) -> float:
     if x >= ordered[-1][0]:
         return float(ordered[-1][1])
 
-    for (t0, d0), (t1, d1) in zip(ordered, ordered[1:]):
+    for (t0, d0), (t1, d1) in itertools.pairwise(ordered):
         if t0 <= x <= t1:
             span = t1 - t0
             if span <= 0:
@@ -125,7 +131,7 @@ def validate_points(points: list[tuple[float, int]]) -> list[tuple[float, int]]:
         try:
             temp_raw, duty_raw = pair
             temp = float(temp_raw)
-            duty = int(round(float(duty_raw)))
+            duty = round(float(duty_raw))
         except (TypeError, ValueError):
             _LOGGER.warning("skipping invalid curve point: %r", pair)
             continue
@@ -135,12 +141,10 @@ def validate_points(points: list[tuple[float, int]]) -> list[tuple[float, int]]:
 
     # Sort and dedupe by temperature (last value for a given temp wins).
     cleaned.sort(key=lambda p: p[0])
-    deduped: dict[float, int] = {}
-    for temp, duty in cleaned:
-        deduped[temp] = duty
+    deduped: dict[float, int] = dict(cleaned)
     result: list[tuple[float, int]] = [(t, deduped[t]) for t in sorted(deduped)]
 
-    if len(result) >= 2:
+    if len(result) >= _MIN_CURVE_POINTS:
         return result
 
     # Pad up to two anchor points holding whatever duty we have (or a safe 50).
@@ -182,12 +186,12 @@ def software_failsafe(
     is used as ``d``.  ``channel`` selects the duty floor: ``"pump"`` is clamped
     to a minimum of 20 % to respect the firmware limit; other channels use 0.
     """
-    if isinstance(points_or_duty, (list, tuple)) and not isinstance(points_or_duty, (int, float)):
+    if isinstance(points_or_duty, (list, tuple)):
         validated = validate_points(list(points_or_duty))
         duty = validated[0][1] if validated else 50
     else:
         try:
-            duty = int(round(float(points_or_duty)))
+            duty = round(float(points_or_duty))
         except (TypeError, ValueError):
             _LOGGER.warning("software_failsafe got non-numeric duty %r, using 50", points_or_duty)
             duty = 50
@@ -237,7 +241,7 @@ class DutySmoother:
 
         # First sample: apply immediately and record it.
         if self._last_applied is None:
-            applied = int(round(target_f))
+            applied = round(target_f)
             self._last_applied = applied
             return applied
 
@@ -250,11 +254,11 @@ class DutySmoother:
 
         if delta > 0:
             # Jump up, bounded by max_step_up.
-            step = min(int(round(delta)), self.max_step_up)
+            step = min(round(delta), self.max_step_up)
             new_value = last + step
         else:
             # Ramp down by at most max_step_down per tick.
-            step = min(int(round(-delta)), self.max_step_down)
+            step = min(round(-delta), self.max_step_down)
             new_value = last - step
 
         new_value = min(max(new_value, DUTY_MIN), DUTY_MAX)
