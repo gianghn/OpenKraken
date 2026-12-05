@@ -119,6 +119,8 @@ info "staged at $PKGROOT"
 # --- copy the python package from source ------------------------------------
 step "Copying openkraken package from source"
 cp -a "$PROJECT_ROOT/openkraken" "$PKGROOT/usr/lib/openkraken/openkraken"
+# Root helper the in-app updater runs through pkexec (apt upgrade from our repo).
+install -m 755 "$PROJECT_ROOT/packaging/apt-update.sh" "$PKGROOT/usr/lib/openkraken/apt-update"
 # Drop caches / compiled artefacts so the package is reproducible and lean.
 find "$PKGROOT/usr/lib/openkraken/openkraken" -type d -name '__pycache__' -prune -exec rm -rf {} +
 find "$PKGROOT/usr/lib/openkraken/openkraken" -type f -name '*.py[co]' -delete
@@ -235,7 +237,7 @@ chmod 644 "$PKGROOT/usr/share/doc/$PKG_NAME/README.md" \
 cat >"$PKGROOT/usr/share/doc/$PKG_NAME/copyright" <<'COPYRIGHT'
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: OpenKraken
-Source: https://github.com/davidboulay/OpenKraken
+Source: https://github.com/gianghn/OpenKraken
 
 Files: *
 Copyright: 2026 David Boulay and OpenKraken contributors
@@ -286,7 +288,7 @@ Installed-Size: $INSTALLED_SIZE_KB
 Depends: $DEB_DEPENDS
 Section: utils
 Priority: optional
-Homepage: https://github.com/davidboulay/OpenKraken
+Homepage: https://github.com/gianghn/OpenKraken
 Description: $README_TAGLINE
  $DESCRIPTION_SHORT
  .

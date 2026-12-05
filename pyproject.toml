@@ -38,7 +38,7 @@ dependencies = [
 gui = ["PyQt6>=6.4"]
 
 [project.urls]
-Homepage = "https://github.com/davidboulay/OpenKraken"
+Homepage = "https://github.com/gianghn/OpenKraken"
 "liquidctl" = "https://github.com/liquidctl/liquidctl"
 
 [project.scripts]
